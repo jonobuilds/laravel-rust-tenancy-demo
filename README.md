@@ -105,16 +105,25 @@ npm ci && npm run build
 
 ### Deploy commands
 
+Cloud puts the binary at `/var/www/bin/laravel-rust-tenancy-demo`. The live environment's deploy
+command is only:
+
 ```shell
-laravel-rust-tenancy-demo migrate --force
-laravel-rust-tenancy-demo tenants:migrate
-laravel-rust-tenancy-demo demo:setup
-laravel-rust-tenancy-demo tenants:pending-create --fill
+/var/www/bin/laravel-rust-tenancy-demo migrate --force
 ```
 
-- `demo:setup` makes acme and globex if they don't exist yet and resets them, so a deploy also
-  resets the showcases.
-- `tenants:migrate` runs any tenant migration that a deploy adds.
+After the first deploy, seed the showcases and the pending pool once, as a one-off command
+(`cloud command:run`):
+
+```shell
+/var/www/bin/laravel-rust-tenancy-demo demo:setup
+/var/www/bin/laravel-rust-tenancy-demo tenants:pending-create --fill
+```
+
+- `demo:setup` makes acme and globex if they don't exist yet and resets them. The nightly job
+  resets them after that.
+- When a deploy adds a tenant migration, run
+  `/var/www/bin/laravel-rust-tenancy-demo tenants:migrate` too, or add it to the deploy command.
 
 Enable the **Scheduler** toggle on the environment's App cluster. Don't add a queue worker
 cluster: the app starts its own short-lived worker when it queues work.
@@ -130,7 +139,7 @@ Cloud sets `APP_KEY` itself. Set these:
 | `APP_DEBUG` | `false` | No error details on public pages |
 | `APP_URL` | `https://laravel-rust-tenancy-demo.jonobuilds.dev` | Scheme and port for the URLs the demo builds |
 | `DB_CONNECTION` | `postgres` | |
-| `DATABASE_URL` | `postgres://<user>:<password>@<direct host>/production?sslmode=verify-full` | The central database. Use the Neon endpoint's direct host, not the `-pooler` one. The user needs `CREATEDB` and `CREATEROLE`. Keep `sslmode=verify-full` |
+| `DATABASE_URL` | `postgres://<user>:<password>@<endpoint>.<region>.aws.neon.tech/production?sslmode=verify-full` | The central database. Use the endpoint's direct host under its Neon name, `ep-….eu-west-2.aws.neon.tech`, not the `-pooler` one and not Cloud's `ep-….aws-eu-west-2.pg.laravel.cloud` alias (see below). The user needs `CREATEDB` and `CREATEROLE`. Keep `sslmode=verify-full` |
 | `SSL_CERT_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system CA bundle that `verify-full` checks the server against (see below) |
 | `SESSION_DRIVER` | `database` | |
 | `SESSION_CONNECTION` | `postgres` | |
@@ -167,23 +176,34 @@ system's CA certificates, not the copy of Mozilla's roots compiled into sqlx.
   `/etc/ssl/certs/ca-certificates.crt`.
 - A `sslrootcert=` parameter in the URL adds a certificate on top of those roots. It doesn't
   replace them.
+- On Laravel Cloud's image (Ubuntu 24.04) the bundle is `/etc/ssl/certs/ca-certificates.crt`.
+
+**Why the Neon hostname.** Inside Cloud, the `*.pg.laravel.cloud` alias that Cloud shows for
+the database reaches the same endpoint, but it presents Neon's certificate, which is for
+`*.<region>.aws.neon.tech`. `verify-full` then fails with "certificate not valid for name".
+The endpoint's own Neon name, `<endpoint>.<region>.aws.neon.tech`, matches the certificate.
+
+**The Cloud domain.** In production the framework answers only `APP_URL`'s host and its
+subdomains, so the free `*.laravel.cloud` domain gives `400 Bad Request` on every page but
+`/up` until the custom domain is live.
 
 ### Cloudflare DNS
 
-Laravel Cloud shows the target for each custom domain when you add it. Add both the base
-domain and its wildcard as custom domains in Cloud. Then create these records in the
-`jonobuilds.dev` zone:
+Add the custom domain in Cloud with wildcard subdomains on (`cloud domain:create --name=…
+--wildcard-enabled=true --cloudflare-strategy=dns`), then create the records Cloud lists in
+the `jonobuilds.dev` zone. For this environment they are:
 
-| Type | Name | Target | Proxy status |
-|---|---|---|---|
-| `CNAME` | `laravel-rust-tenancy-demo` | the target Cloud gives | **DNS only** (grey cloud) |
-| `CNAME` | `*.laravel-rust-tenancy-demo` | the target Cloud gives | **DNS only** (grey cloud) |
+| Type | Name | Value | Proxy status | What it's for |
+|---|---|---|---|---|
+| `TXT` | `_cf-custom-hostname.laravel-rust-tenancy-demo` | the token Cloud gives | DNS only | Proves you own the hostname, before traffic moves |
+| `CNAME` | `_acme-challenge.laravel-rust-tenancy-demo` | `laravel-rust-tenancy-demo.jonobuilds.dev.<id>.dcv.cloudflare.com` | **DNS only** (grey cloud) | Permanent certificate validation (DCV delegation) for both the base and the wildcard certificate. Keep it: renewals use it |
+| `CNAME` | `laravel-rust-tenancy-demo` | `to.laravel.cloud` | **DNS only** (grey cloud) | The central site |
+| `CNAME` | `*.laravel-rust-tenancy-demo` | `to.laravel.cloud` | **DNS only** (grey cloud) | Every workspace subdomain |
 
-Both must be DNS only. Cloudflare's free certificate covers `jonobuilds.dev` and
+All of them must be DNS only. Cloudflare's free certificate covers `jonobuilds.dev` and
 `*.jonobuilds.dev`, but not a second-level wildcard such as
 `*.laravel-rust-tenancy-demo.jonobuilds.dev`. A proxied record would break HTTPS for every
-workspace. DNS only lets Cloud issue the certificates itself. Add any verification records Cloud
-asks for as DNS only too.
+workspace. DNS only lets Cloud issue the certificates itself. Then run `cloud domain:verify`.
 
 ## Running it locally
 
