@@ -2,8 +2,10 @@ import { Button, Callout, Checkbox, Input, Link } from '@fluxui-dev/react';
 import { Form, Head, usePage } from '@inertiajs/react';
 
 import AuthLayout from '@/layouts/AuthLayout';
+import { usePath } from '@/components/usePath';
 
 export default function Login() {
+    const path = usePath();
     const { status } = usePage().props;
 
     return (
@@ -12,7 +14,7 @@ export default function Login() {
             description="Enter your email and password below to log in"
             footer={
                 <>
-                    Don't have an account? <Link href="/register">Sign up</Link>
+                    Don't have an account? <Link href={path('/register')}>Sign up</Link>
                 </>
             }
         >
@@ -20,7 +22,7 @@ export default function Login() {
 
             {status && <Callout variant="success" heading={status} className="mb-6" />}
 
-            <Form action="/login" method="post" resetOnError={['password']} className="flex flex-col gap-6">
+            <Form action={path('/login')} method="post" resetOnError={['password']} className="flex flex-col gap-6">
                 <Input
                     name="email"
                     type="email"
@@ -41,7 +43,7 @@ export default function Login() {
                         viewable
                         required
                     />
-                    <Link href="/forgot-password" variant="subtle" className="absolute end-0 top-0 text-sm">
+                    <Link href={path('/forgot-password')} variant="subtle" className="absolute end-0 top-0 text-sm">
                         Forgot password?
                     </Link>
                 </div>

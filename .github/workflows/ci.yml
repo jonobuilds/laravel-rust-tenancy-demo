@@ -35,6 +35,13 @@ jobs:
             # Override .cargo/config.toml's shared local build-dir for rust-cache...
             CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
             DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/laravel
+            DB_CONNECTION: postgres
+            SESSION_CONNECTION: postgres
+            DB_CACHE_CONNECTION: postgres
+            DB_QUEUE_CONNECTION: postgres
+            DB_QUEUE_FAILED_CONNECTION: postgres
+            DB_FEATURE_CONNECTION: postgres
+            DB_WORKFLOW_CONNECTION: postgres
         steps:
             - uses: actions/checkout@v7
 
@@ -54,6 +61,35 @@ jobs:
 
             - name: Test
               run: cargo test
+
+    isolation-lab:
+        name: Isolation lab
+        runs-on: ubuntu-latest
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: dtolnay/rust-toolchain@stable
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  cache: npm
+
+            # The cookie attempt signs in through the real login page.
+            - name: Build assets
+              run: npm ci && npm run build
+
+            # A throwaway PostgreSQL from the runner's own binaries, removed at the end.
+            - name: Run the seven attempts
+              run: PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)" ./scripts/test-isolation-lab.sh
 
     frontend:
         name: Frontend

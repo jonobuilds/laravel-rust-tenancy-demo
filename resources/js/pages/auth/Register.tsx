@@ -2,22 +2,24 @@ import { Button, Input, Link } from '@fluxui-dev/react';
 import { Form, Head } from '@inertiajs/react';
 
 import AuthLayout from '@/layouts/AuthLayout';
+import { usePath } from '@/components/usePath';
 
 export default function Register() {
+    const path = usePath();
     return (
         <AuthLayout
             title="Create an account"
             description="Enter your details below to create your account"
             footer={
                 <>
-                    Already have an account? <Link href="/login">Log in</Link>
+                    Already have an account? <Link href={path('/login')}>Log in</Link>
                 </>
             }
         >
             <Head title="Register" />
 
             <Form
-                action="/register"
+                action={path('/register')}
                 method="post"
                 resetOnError={['password', 'password_confirmation']}
                 className="flex flex-col gap-6"

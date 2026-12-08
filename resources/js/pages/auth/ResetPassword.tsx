@@ -2,6 +2,7 @@ import { Button, Input } from '@fluxui-dev/react';
 import { Form, Head } from '@inertiajs/react';
 
 import AuthLayout from '@/layouts/AuthLayout';
+import { usePath } from '@/components/usePath';
 
 interface Props {
     token: string;
@@ -9,12 +10,13 @@ interface Props {
 }
 
 export default function ResetPassword({ token, email }: Props) {
+    const path = usePath();
     return (
         <AuthLayout title="Reset password" description="Please enter your new password below">
             <Head title="Reset password" />
 
             <Form
-                action="/reset-password"
+                action={path('/reset-password')}
                 method="post"
                 transform={(data) => ({ ...data, token, email })}
                 resetOnError={['password', 'password_confirmation']}

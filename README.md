@@ -1,66 +1,242 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# laravel-rust-tenancy demo
 
-## About Laravel
+An unofficial public demo of [laravel-rust-tenancy](https://github.com/jonobuilds/laravel-rust-tenancy):
+a database and a login role per tenant on PostgreSQL, for Laravel for Rust. Not affiliated
+with Laravel.
 
-Laravel for Rust is a full-stack web framework built for ambitious applications. We believe building software should be a productive, rewarding experience from day one. Laravel gives you everything you need out of the box by handling the foundational pieces of modern web development, such as:
+Visitors get their own workspace on its own subdomain, then try to break into someone else's
+with the isolation lab: seven fixed attempts that each show the server's real answer.
 
-- [Simple, fast routing engine](https://laravel.com/rust/docs/routing).
-- Expressive [request validation](https://laravel.com/rust/docs/validation).
-- Multiple back-ends for [session](https://laravel.com/rust/docs/session) and [cache](https://laravel.com/rust/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/rust/docs/models).
-- Database agnostic [schema migrations](https://laravel.com/rust/docs/migrations).
-- [Robust background job processing](https://laravel.com/rust/docs/queues).
-- [Concurrent task management](https://laravel.com/rust/docs/tasks).
-- [Durable, fault-tolerant workflows](https://laravel.com/rust/docs/workflows).
-- [Real-time event broadcasting](https://laravel.com/rust/docs/broadcasting).
-- Modern full-stack frontend integration with [Inertia](https://laravel.com/rust/docs/inertia).
+Live at <https://laravel-rust-tenancy-demo.jonobuilds.dev>.
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+## What it shows
 
-## About This Starter Kit
+| Stop | Where | Package feature |
+|---|---|---|
+| Your own subdomain | "Create a workspace" on the landing page | Pending pool (`provision_from_pending`), `SubdomainResolver`, per-tenant roles |
+| Sign-in scoping | Open the other showcase in another tab | `BindSessionToTenant`, host-only session cookies |
+| Isolation lab | Workspace → Isolation lab | Database per tenant, login role per tenant, closed central database |
+| Invoice #42 | Workspace → Invoice workflow | `workflows::as_tenant`, tenant-scoped unique keys and resume URLs |
+| Jobs and cache | Workspace → Jobs and cache | `TenantAware` jobs, the tenant cache store |
+| Rolling migration | Under the hood | `tenants:migrate --rolling`, `--status --json` |
 
-This starter kit is a minimal Laravel for Rust application with registration, login, logout, and password reset, built with Inertia, React, and [Flux for React](https://fluxui.dev/react/docs/installation). The dashboard uses Flux's sidebar layout with an inset main panel.
+Every workspace page has a dark "How this request was resolved" panel, filled from the live
+request: tenant, how it was identified, `current_database()`, `current_user`, the session
+cookie's scope, the cache store, the queue tag and the trace span.
 
-## Getting Started
+**The isolation lab.** Each attempt runs on its own connection as the workspace's runtime
+login role, with a 3-second statement timeout. Ten runs a minute per workspace. The target is
+the other showcase (globex, or acme when you are in globex).
 
-You'll need [Rust](https://rustup.rs), [Node.js](https://nodejs.org), and the new Laravel CLI. Install the CLI on macOS or Linux:
+1. Connect to the target's database.
+2. Connect to the demo's central database.
+3. `CREATE DATABASE`.
+4. `CREATE ROLE`, then `GRANT` the target's group role to yourself.
+5. `pg_terminate_backend` on a live session of the target's role.
+6. The session cookie. The lab signs a throwaway user in on this workspace and sends *that*
+   session's cookie to the target. It never touches the visitor's own cookie. The target
+   answers 403, and the throwaway user is deleted.
+7. `cache::get` of a key every workspace writes.
+
+Any attempt that gets through is shown in red and logged at `ERROR` with target
+`isolation_lab`. Nothing is emailed.
+
+**The `postgres` database.** On Laravel Cloud every role can still connect to the cluster's
+`postgres` database. Neon owns it (as `cloud_admin`), so it can't be closed. It holds no tenant
+data. Attempt 2 targets the demo's own central database, which is closed.
+
+## How it's built
+
+- Laravel for Rust 0.2, from the `laravel-rust-flux-react` starter kit: Inertia, React, Flux
+  UI and Tailwind.
+- laravel-rust-tenancy `=0.2.0-beta.8`, installed with `tenancy:install --users`.
+  - Each workspace has its own database and its own login role: `tenant_database_users = true`.
+  - Role passwords are set as plain text, which Neon requires:
+    `tenant_user_passwords = Plaintext`.
+  - Three pending databases are kept ready, so creating a workspace is a rename.
+- The central database is the cluster's `production` database, Laravel Cloud's default. Nothing
+  argued for a separate one. Tenant databases are `tenant_<key>`.
+- Visitor workspaces are deleted 24 hours after they were made, with
+  `deletion::schedule`. The two showcases, acme and globex, are kept and reset every night.
+- There is no standing queue worker, because polling the jobs table would keep a serverless
+  database awake. A request that queues work starts a short-lived
+  `queue:work --stop-when-empty` in the background. The scheduler drains the queue hourly.
+
+### Schedule
+
+Nothing runs more often than hourly, so nothing wakes the app or the database more often than
+that.
+
+| When | Command | What |
+|---|---|---|
+| Hourly | `tenants:delete-due` | Delete visitor workspaces past their 24 hours |
+| Hourly | `tenants:pending-create --fill` | Keep the pending pool at 3 |
+| Hourly | `queue:work --stop-when-empty --max-time=600` | Drain anything delayed jobs or workflows left |
+| 00:00 UTC | `demo:nightly` | Reset the showcases, their users, projects, settings and Invoice #42 runs. Prune the events feed. Start the rolling migration |
+
+**The nightly migration.** Each night registers one harmless tenant migration, named
+`YYYY_MM_DD_235900_nightly_add_probe` or `…_drop_probe`. It adds or drops the nullable column
+`projects.nightly_probe`, on alternate nights from 2026-12-08. `demo:nightly` rolls it out with
+`tenants:migrate --rolling --canary-tenant=acme --batch=5`. The tenant migration list is bound
+in the container and built on every use, so the new night's migration appears without a
+restart.
+
+### Path tenants
+
+`DEMO_SUBDOMAINS=false` serves every workspace at `/t/<key>` on the base domain. This is a
+fallback for hosts without wildcard DNS.
+
+- The session and XSRF cookies are renamed per workspace with `ScopeSessionCookies`, since
+  every workspace then shares one host.
+- Lab attempt 6 sends the stolen session under the target's cookie name, so only
+  `BindSessionToTenant` is left to refuse it.
+
+With subdomains on and `DEMO_PATH_TENANTS=true`, `/t/<key>/…` on the base domain redirects to
+the workspace's subdomain (`RedirectToPrimaryDomain`).
+
+## Deploying to Laravel Cloud
+
+### Build commands
 
 ```shell
-curl -fsSL https://laravel.com/install.sh | sh
+cargo build --release
+npm ci && npm run build
 ```
 
-On Windows, run the PowerShell installer instead:
-
-```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://laravel.com/install.ps1 | iex"
-```
-
-Open a new terminal, and check that `laravel --version` prints `Laravel CLI`. If you use [Laravel Herd](https://herd.laravel.com), which ships its own `laravel` command, make sure `~/.laravel/bin` comes first on your `PATH`.
-
-Then, from the project's directory, install the frontend dependencies, create your `.env` file and application key, set up the database, and start the server, queue worker, and Vite together:
+### Deploy commands
 
 ```shell
-npm install
-cp .env.example .env
-laravel key:generate
-laravel migrate:fresh
-laravel dev
+laravel-rust-tenancy-demo migrate --force
+laravel-rust-tenancy-demo tenants:migrate
+laravel-rust-tenancy-demo demo:setup
+laravel-rust-tenancy-demo tenants:pending-create --fill
 ```
 
-The application uses PostgreSQL by default. Before migrating, point `DATABASE_URL` in your `.env` file at an existing database.
+- `demo:setup` makes acme and globex if they don't exist yet and resets them, so a deploy also
+  resets the showcases.
+- `tenants:migrate` runs any tenant migration that a deploy adds.
 
-## Learning Laravel
+Enable the **Scheduler** toggle on the environment's App cluster. Don't add a queue worker
+cluster: the app starts its own short-lived worker when it queues work.
 
-Laravel for Rust has extensive and thorough [documentation](https://laravel.com/rust/docs), making it a breeze to get started with the framework. If you're new to Laravel for Rust, start with the [installation guide](https://laravel.com/rust/docs/installation).
+### Environment variables
 
-## Code of Conduct
+Cloud sets `APP_KEY` itself. Set these:
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+| Variable | Value | What it's for |
+|---|---|---|
+| `APP_NAME` | `Tenancy demo` | Page titles |
+| `APP_ENV` | `production` | |
+| `APP_DEBUG` | `false` | No error details on public pages |
+| `APP_URL` | `https://laravel-rust-tenancy-demo.jonobuilds.dev` | Scheme and port for the URLs the demo builds |
+| `DB_CONNECTION` | `postgres` | |
+| `DATABASE_URL` | `postgres://<user>:<password>@<direct host>/production?sslmode=verify-full` | The central database. Use the Neon endpoint's direct host, not the `-pooler` one. The user needs `CREATEDB` and `CREATEROLE`. Keep `sslmode=verify-full` |
+| `SSL_CERT_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system CA bundle that `verify-full` checks the server against (see below) |
+| `SESSION_DRIVER` | `database` | |
+| `SESSION_CONNECTION` | `postgres` | |
+| `CACHE_STORE` | `database` | Shared by every instance, as `on_one_runner` and the rate limits need |
+| `DB_CACHE_CONNECTION` | `postgres` | |
+| `QUEUE_CONNECTION` | `database` | |
+| `DB_QUEUE_CONNECTION` | `postgres` | |
+| `DB_QUEUE_FAILED_CONNECTION` | `postgres` | |
+| `DB_FEATURE_CONNECTION` | `postgres` | |
+| `DB_WORKFLOW_CONNECTION` | `postgres` | Where the Invoice #42 and rolling-migration runs are stored |
+| `MAIL_MAILER` | `log` | The demo never sends email |
+| `LOG_CHANNEL` | `stderr` | Cloud's Logs page |
+| `TRUSTED_PROXIES` | `*` | Trust Cloud's edge for `X-Forwarded-*`: real client IPs for the rate limits, and `https` URLs |
+| `DEMO_BASE_DOMAIN` | `laravel-rust-tenancy-demo.jonobuilds.dev` | The central site. Workspaces are `<key>.<base>` |
+| `DEMO_SUBDOMAINS` | `true` | Workspaces on subdomains. `false` serves them at `/t/<key>` instead |
+| `DEMO_PATH_TENANTS` | `true` | Accept `/t/<key>` links and redirect them to the subdomain |
+| `DEMO_MAX_WORKSPACES` | `50` | At most this many live visitor workspaces |
+| `DEMO_WORKSPACE_HOURS` | `24` | A visitor workspace's lifetime |
+| `DEMO_LAB_ORIGIN` | *(empty)* | Where lab attempt 6 sends its requests. Empty means the public URLs |
+| `DEMO_STANDING_WORKER` | `false` | `true` only if a standing queue worker runs, so the app doesn't start its own |
+| `DEMO_REPOSITORY_URL` | `https://github.com/jonobuilds/laravel-rust-tenancy-demo` | The footer's link |
+| `TENANCY_PENDING_POOL_SIZE` | `3` | Pending databases kept ready |
+| `INERTIA_SSR` | `false` | |
 
-## Security Vulnerabilities
+Leave `SESSION_DOMAIN` unset. Session cookies must stay host-only, so each workspace's
+subdomain has its own.
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+**About `verify-full` and the system bundle.** This app turns on sqlx's
+`tls-rustls-ring-native-roots` feature (see `Cargo.toml`). Database TLS then trusts only the
+system's CA certificates, not the copy of Mozilla's roots compiled into sqlx.
+
+- `SSL_CERT_FILE` names the bundle explicitly.
+- Without it, Linux falls back to the usual locations, such as
+  `/etc/ssl/certs/ca-certificates.crt`.
+- A `sslrootcert=` parameter in the URL adds a certificate on top of those roots. It doesn't
+  replace them.
+
+### Cloudflare DNS
+
+Laravel Cloud shows the target for each custom domain when you add it. Add both the base
+domain and its wildcard as custom domains in Cloud. Then create these records in the
+`jonobuilds.dev` zone:
+
+| Type | Name | Target | Proxy status |
+|---|---|---|---|
+| `CNAME` | `laravel-rust-tenancy-demo` | the target Cloud gives | **DNS only** (grey cloud) |
+| `CNAME` | `*.laravel-rust-tenancy-demo` | the target Cloud gives | **DNS only** (grey cloud) |
+
+Both must be DNS only. Cloudflare's free certificate covers `jonobuilds.dev` and
+`*.jonobuilds.dev`, but not a second-level wildcard such as
+`*.laravel-rust-tenancy-demo.jonobuilds.dev`. A proxied record would break HTTPS for every
+workspace. DNS only lets Cloud issue the certificates itself. Add any verification records Cloud
+asks for as DNS only too.
+
+## Running it locally
+
+You'll need Rust, Node.js and PostgreSQL. The app's database account needs `CREATEDB` and
+`CREATEROLE`; it needn't be a superuser.
+
+```shell
+cp .env.example .env              # then set DATABASE_URL
+cargo run -- key:generate
+npm install && npm run build
+cargo run -- migrate
+cargo run -- demo:setup
+cargo run -- tenants:pending-create --fill
+cargo run -- serve
+```
+
+Open <http://localhost:8000>. Browsers resolve `*.localhost` to 127.0.0.1, so
+<http://acme.localhost:8000> works without editing `/etc/hosts`.
+
+## Tests
+
+```shell
+cargo test
+```
+
+`cargo test` runs the unit tests and the central site's tests. The isolation lab's tests need a
+real server with per-tenant roles, so they have a script:
+
+```shell
+./scripts/test-isolation-lab.sh
+```
+
+The script:
+
+1. Starts a throwaway PostgreSQL from Herd's binaries (or `PG_BIN`) on 127.0.0.1, with its data
+   in a new temporary folder.
+2. Migrates the demo and makes the showcases.
+3. Starts the demo, for the session-cookie attempt.
+4. Runs all seven attempts from both showcases, checking each is blocked with the server's own
+   refusal.
+5. Removes everything.
+
+CI runs the same script with the runner's PostgreSQL.
+
+## Known limits
+
+- In laravel-rust-tenancy 0.2.0-beta.8, `tenants:migrate:status` fails when every tenant has
+  its own role. It reads `tenant_migrations` as the runtime role, which may not read it.
+  "Under the hood" reads that table with the owner's credentials instead.
+- Locally, with subdomains on, `/t/<key>` redirects to the subdomain without the `:8000` port,
+  because a primary domain has no port. On the deployed site there is no port, so the
+  redirect works.
 
 ## License
 
-Laravel for Rust is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+MIT, as the starter kit it's built from. See [LICENSE.md](LICENSE.md).

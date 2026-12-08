@@ -4,7 +4,7 @@ use laravel::inertia::{self, Page};
 use laravel::model::create;
 use laravel::prelude::*;
 
-use crate::http::handlers::dashboard;
+use crate::http::handlers::workspace;
 use crate::models::User;
 
 #[laravel::input]
@@ -32,5 +32,5 @@ pub async fn store(auth: Auth<User>, Valid(form): Valid<Registration>) -> larave
 
     auth.login(&user).await?;
 
-    Ok(redirect!(dashboard::show))
+    Ok(Redirect::to(format!("{}/dashboard", workspace::base())))
 }

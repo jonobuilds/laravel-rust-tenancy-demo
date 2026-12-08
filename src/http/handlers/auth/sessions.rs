@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
 use laravel::validation::ValidRequest;
 
-use crate::http::handlers::dashboard;
+use crate::http::handlers::workspace;
 use crate::models::User;
 
 #[laravel::input]
@@ -41,11 +41,11 @@ pub async fn store(auth: Auth<User>, login: ValidRequest<Login>) -> laravel::Res
 
     rate_limit::clear(&key).await?;
 
-    Ok(Redirect::intended(dashboard::show, ()))
+    Ok(Redirect::to(format!("{}/dashboard", workspace::base())))
 }
 
 pub async fn destroy(auth: Auth<User>) -> laravel::Result<Redirect> {
     auth.logout().await?;
 
-    Ok(Redirect::to("/"))
+    Ok(Redirect::to(format!("{}/login", workspace::base())))
 }

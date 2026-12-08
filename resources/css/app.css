@@ -1,6 +1,10 @@
 @import 'tailwindcss';
 @import '@fluxui-dev/react/flux.css';
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/space-grotesk';
+@import '@fontsource-variable/jetbrains-mono';
 
+/* The demo is light only: the ground is light grey, and dark panels are ink. */
 @custom-variant dark (&:where(.dark, .dark *));
 
 @source '../js';
@@ -10,6 +14,94 @@
 @source not '../../target';
 
 @theme {
-    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    --font-sans--font-feature-settings: 'ss06', 'ss07';
+    --font-sans: 'Inter Variable', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --font-display: 'Space Grotesk Variable', 'Inter Variable', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+    --color-ground: #f6f8f8;
+    --color-ink: #0f1720;
+    --color-ink-2: #1b2632;
+    --color-ink-3: #2a3846;
+    --color-line: #dfe5e7;
+    --color-muted: #52606d;
+    /* Teal is for fills; text in teal uses the darker shade, for contrast on light grounds. */
+    --color-teal: #22b3ae;
+    --color-teal-text: #0e6f6b;
+    --color-teal-soft: #e3f5f4;
+    --color-amber: #f2a33a;
+    --color-amber-soft: #fdf1df;
+    --color-danger: #c62828;
+    --color-danger-soft: #fdecec;
+}
+
+/* Flux's accent follows the demo's teal (and a workspace's own accent, when it sets one). */
+:root {
+    --color-accent: var(--workspace-accent, #22b3ae);
+    --color-accent-content: #0e6f6b;
+    --color-accent-foreground: #0f1720;
+}
+
+html {
+    background: var(--color-ground);
+    color: var(--color-ink);
+    color-scheme: light;
+}
+
+body {
+    font-family: var(--font-sans);
+}
+
+h1,
+h2,
+h3,
+.font-display {
+    font-family: var(--font-display);
+    letter-spacing: -0.01em;
+}
+
+code,
+kbd,
+pre,
+samp {
+    font-family: var(--font-mono);
+}
+
+/* A dark panel: ink ground, light text, mono rows. */
+.panel-dark {
+    background: var(--color-ink);
+    color: #e6edf0;
+    border-radius: 0.75rem;
+}
+
+.panel-dark .label {
+    color: #8fa1ad;
+}
+
+.panel-dark .value {
+    color: #ffffff;
+    font-family: var(--font-mono);
+}
+
+.panel-dark a {
+    color: #7fdcd8;
+}
+
+.card {
+    background: #ffffff;
+    border: 1px solid var(--color-line);
+    border-radius: 0.75rem;
+}
+
+:focus-visible {
+    outline: 2px solid var(--color-teal-text);
+    outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+    }
 }

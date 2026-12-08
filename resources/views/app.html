@@ -3,18 +3,8 @@
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
-
-        <script>
-            (() => {
-                let saved;
-                try { saved = localStorage['flux.appearance']; } catch {}
-                const media = matchMedia('(prefers-color-scheme: dark)');
-                const dark = saved ? saved === 'dark' : media.matches;
-                const html = document.documentElement;
-                html.classList.toggle('dark', dark);
-                html.style.colorScheme = dark ? 'dark' : 'light';
-            })();
-        </script>
+        <meta name="robots" content="noindex">
+        <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 
         {{ vite_react_refresh() }}
         {{ vite("resources/js/app.tsx", "resources/js/pages/" ~ page.component ~ ".tsx") }}

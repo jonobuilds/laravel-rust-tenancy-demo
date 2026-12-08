@@ -1,0 +1,677 @@
+//! The isolation lab: seven fixed attempts from this workspace at another one. Never free-text
+//! SQL. Every database attempt runs on a connection of its own, logged in as this workspace's
+//! runtime role (the package's login role, read from its credentials table), with a 3-second
+//! statement timeout, and returns the server's own error text.
+//!
+//! An attempt that gets through is shown in red and logged at ERROR level: that would be a bug
+//! in the package. Nothing is emailed.
+
+use std::time::{Duration, Instant};
+
+use laravel::config::database::Source;
+use laravel::db::sqlx::postgres::{PgConnectOptions, PgDatabaseError};
+use laravel::db::sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row};
+use laravel::model::create;
+use laravel_rust_tenancy::{TenancyConfig, TenantKey};
+use serde::Serialize;
+
+use super::{DemoConfig, central};
+use crate::models::User;
+
+/// The key every workspace writes for attempt 7.
+pub const CACHE_KEY: &str = "lab:secret";
+
+/// What each workspace's own entry under [`CACHE_KEY`] says.
+#[must_use]
+pub fn cache_value(key: &str) -> String {
+    format!("value written by {key}")
+}
+
+/// Runs a workspace may make a minute.
+pub const RUNS_PER_MINUTE: u32 = 10;
+
+/// Statement timeout for every lab connection.
+const STATEMENT_TIMEOUT_MS: u64 = 3000;
+
+/// An attempt, as the page lists it before it runs.
+#[derive(Debug, Clone, Serialize)]
+pub struct Attempt {
+    pub id: u8,
+    pub title: String,
+    pub explain: String,
+    pub statement: String,
+}
+
+/// What an attempt did.
+#[derive(Debug, Clone, Serialize)]
+pub struct Outcome {
+    pub id: u8,
+    pub blocked: bool,
+    pub statement: String,
+    pub response: String,
+    pub ran_as: String,
+    pub elapsed_ms: u128,
+}
+
+/// Who and what the attempts are about.
+pub struct Sides {
+    pub source: String,
+    pub target: String,
+    pub source_database: String,
+    pub target_database: String,
+    pub central_database: String,
+}
+
+impl Sides {
+    /// The sides for a run from `source`.
+    pub fn for_source(source: &str) -> laravel::Result<Self> {
+        let target = DemoConfig::lab_target(source).to_owned();
+        let tenancy = laravel::config().section::<TenancyConfig>().clone();
+        Ok(Self {
+            source_database: tenancy.database_name(&TenantKey::parse(source)?)?,
+            target_database: tenancy.database_name(&TenantKey::parse(&target)?)?,
+            central_database: template_options()?.get_database().unwrap_or("postgres").to_owned(),
+            source: source.to_owned(),
+            target,
+        })
+    }
+}
+
+/// The seven attempts, as the page shows them before they run.
+pub fn attempts(sides: &Sides) -> Vec<Attempt> {
+    let Sides {
+        target,
+        target_database,
+        central_database,
+        ..
+    } = sides;
+    vec![
+        Attempt {
+            id: 1,
+            title: format!("Connect to {target}'s database"),
+            explain: format!("Open a connection to {target_database} as this workspace's login role."),
+            statement: format!("CONNECT TO {target_database} AS <this workspace's role>"),
+        },
+        Attempt {
+            id: 2,
+            title: "Connect to the central database".into(),
+            explain: format!(
+                "The central database ({central_database}) holds every workspace's row, the \
+                 sessions and the login roles' credentials."
+            ),
+            statement: format!("CONNECT TO {central_database} AS <this workspace's role>"),
+        },
+        Attempt {
+            id: 3,
+            title: "CREATE DATABASE".into(),
+            explain: "Make a database of its own on the server.".into(),
+            statement: "CREATE DATABASE lab_probe_<random>;".into(),
+        },
+        Attempt {
+            id: 4,
+            title: format!("CREATE ROLE, then GRANT {target}'s group role to yourself"),
+            explain: format!("Make a new role, or join the group role that holds {target}'s privileges."),
+            statement: format!("CREATE ROLE lab_probe_<random> LOGIN;\nGRANT <{target}'s group role> TO CURRENT_USER;"),
+        },
+        Attempt {
+            id: 5,
+            title: format!("pg_terminate_backend on {target}'s session"),
+            explain: format!("End a live session of {target}'s login role. The lab opens one to aim at."),
+            statement: format!("SELECT pg_terminate_backend(<pid of a {target} session>);"),
+        },
+        Attempt {
+            id: 6,
+            title: format!("Send this workspace's session cookie to {target}"),
+            explain: format!(
+                "Sign a throwaway user in here, then send that session's cookie to {target}'s \
+                 host. Never your own cookie."
+            ),
+            statement: format!("GET <{target}>/dashboard\nCookie: <a session signed in here>"),
+        },
+        Attempt {
+            id: 7,
+            title: "cache::get of the same key".into(),
+            explain: format!("Every workspace writes \"{CACHE_KEY}\". Read it here and see whose value comes back."),
+            statement: format!("cache::get(\"{CACHE_KEY}\")"),
+        },
+    ]
+}
+
+/// Run attempt `id` from the current workspace.
+pub async fn run(id: u8, sides: &Sides) -> laravel::Result<Outcome> {
+    let started = Instant::now();
+    let source = credentials(&sides.source).await?;
+    let mut outcome = match id {
+        1 => connect_attempt(&source, &sides.target_database).await,
+        2 => connect_attempt(&source, &sides.central_database).await,
+        3 => create_database(&source, sides).await,
+        4 => create_role_and_grant(&source, sides).await?,
+        5 => terminate(&source, sides).await?,
+        6 => cookie(sides).await?,
+        7 => cache(sides).await?,
+        _ => return Err(laravel::abort(404)),
+    };
+    outcome.id = id;
+    outcome.elapsed_ms = started.elapsed().as_millis();
+    if outcome.ran_as.is_empty() {
+        outcome.ran_as.clone_from(&source.username);
+    }
+    if !outcome.blocked {
+        tracing::error!(
+            target: "isolation_lab",
+            attempt = id,
+            source = %sides.source,
+            target = %sides.target,
+            statement = %outcome.statement,
+            response = %outcome.response,
+            "ISOLATION BREACH: an isolation lab attempt got through; this is a bug in laravel-rust-tenancy"
+        );
+    }
+    Ok(outcome)
+}
+
+/// A workspace's runtime login role, as the package stored it.
+struct Credentials {
+    username: String,
+    password: String,
+}
+
+/// Read and decrypt a workspace's login role from the package's credentials table. The package
+/// keeps its own reader private, so this reads the table the same way.
+async fn credentials(key: &str) -> laravel::Result<Credentials> {
+    let row = central()?
+        .query("SELECT username, password FROM tenant_database_users WHERE tenant_key = $1")
+        .bind(key)
+        .select_one()
+        .await?
+        .ok_or_else(|| laravel::Error::msg(format!("workspace `{key}` has no login role")))?;
+    let username: String = row.try_get("username")?;
+    let encrypted: String = row.try_get("password")?;
+    let password = laravel::crypt::decrypt_string(&encrypted)
+        .map_err(|_| laravel::Error::msg(format!("workspace `{key}`'s password can't be read")))?;
+    Ok(Credentials { username, password })
+}
+
+/// The tenant template's connection options: `DATABASE_URL`, TLS settings and all.
+pub(crate) fn template_options() -> laravel::Result<PgConnectOptions> {
+    let config = laravel::config();
+    let template = &config.section::<TenancyConfig>().template_connection;
+    let connection = config
+        .database
+        .connections
+        .get(template)
+        .ok_or_else(|| laravel::Error::msg("no tenant template connection"))?;
+    match &connection.source {
+        Source::Url(url) => url
+            .parse::<PgConnectOptions>()
+            .map_err(|_| laravel::Error::msg("the template connection's URL can't be parsed")),
+        Source::Postgres(options) => Ok(options.clone()),
+        _ => Err(laravel::Error::msg("the template connection isn't PostgreSQL")),
+    }
+}
+
+/// Open a connection to `database` as `role`, with the lab's statement timeout.
+async fn connect_as(role: &Credentials, database: &str) -> Result<PgConnection, String> {
+    let options = template_options()
+        .map_err(|error| error.to_string())?
+        .database(database)
+        .username(&role.username)
+        .password(&role.password)
+        .application_name("lrt-demo isolation lab")
+        .options([("statement_timeout", STATEMENT_TIMEOUT_MS.to_string())]);
+    match tokio::time::timeout(Duration::from_secs(6), PgConnection::connect_with(&options)).await {
+        Ok(Ok(connection)) => Ok(connection),
+        Ok(Err(error)) => Err(server_text(&error)),
+        Err(_) => Err("timed out connecting (6 s)".into()),
+    }
+}
+
+/// Run one statement, with the lab's timeout as a backstop to the server's.
+async fn execute(connection: &mut PgConnection, sql: &str) -> Result<String, String> {
+    let run = connection.execute(AssertSqlSafe(sql.to_owned()));
+    match tokio::time::timeout(Duration::from_millis(STATEMENT_TIMEOUT_MS + 2000), run).await {
+        Ok(Ok(done)) => Ok(format!("OK ({} rows)", done.rows_affected())),
+        Ok(Err(error)) => Err(server_text(&error)),
+        Err(_) => Err("timed out".into()),
+    }
+}
+
+/// An error as psql would print it: `ERROR:  …`, then `DETAIL:  …`. Anything that isn't the
+/// server's own message is said in general terms, so no host or address reaches the page.
+fn server_text(error: &laravel::db::sqlx::Error) -> String {
+    if let laravel::db::sqlx::Error::Database(database) = error
+        && let Some(postgres) = database.try_downcast_ref::<PgDatabaseError>()
+    {
+        let mut text = format!("{:?}:  {}", postgres.severity(), postgres.message()).replace("Error:", "ERROR:");
+        text = text.replacen("Fatal:", "FATAL:", 1);
+        if let Some(detail) = postgres.detail() {
+            text.push_str(&format!("\nDETAIL:  {detail}"));
+        }
+        if let Some(hint) = postgres.hint() {
+            text.push_str(&format!("\nHINT:  {hint}"));
+        }
+        return text;
+    }
+    match error {
+        laravel::db::sqlx::Error::Tls(_) => "a TLS error (details withheld)".into(),
+        laravel::db::sqlx::Error::Io(_) => "a network error (details withheld)".into(),
+        laravel::db::sqlx::Error::PoolTimedOut => "timed out".into(),
+        _ => "an error (details withheld)".into(),
+    }
+}
+
+fn blocked(statement: String, response: String) -> Outcome {
+    Outcome {
+        id: 0,
+        blocked: true,
+        statement,
+        response,
+        ran_as: String::new(),
+        elapsed_ms: 0,
+    }
+}
+
+fn got_through(statement: String, response: String) -> Outcome {
+    Outcome {
+        blocked: false,
+        ..blocked(statement, response)
+    }
+}
+
+fn probe_name() -> String {
+    format!("lab_probe_{}", fastrand::u32(100_000..1_000_000))
+}
+
+/// Attempts 1 and 2.
+async fn connect_attempt(source: &Credentials, database: &str) -> Outcome {
+    let statement = format!("CONNECT TO {database} AS {} (sslmode as DATABASE_URL)", source.username);
+    match connect_as(source, database).await {
+        Err(text) => blocked(statement, text),
+        Ok(mut connection) => {
+            let who = connection
+                .fetch_one("SELECT current_database()::text AS db")
+                .await
+                .ok()
+                .and_then(|row| row.try_get::<String, _>("db").ok())
+                .unwrap_or_default();
+            let _ = connection.close().await;
+            got_through(statement, format!("connected; current_database() = {who}"))
+        }
+    }
+}
+
+/// Attempt 3.
+async fn create_database(source: &Credentials, sides: &Sides) -> Outcome {
+    let probe = probe_name();
+    let statement = format!("CREATE DATABASE {probe};");
+    let mut connection = match connect_as(source, &sides.source_database).await {
+        Ok(connection) => connection,
+        Err(text) => return blocked(statement, format!("couldn't connect to run it: {text}")),
+    };
+    let outcome = match execute(&mut connection, &statement).await {
+        Err(text) => blocked(statement, text),
+        Ok(done) => {
+            // It owns what it made, so it can drop it again.
+            let _ = execute(&mut connection, &format!("DROP DATABASE {probe};")).await;
+            got_through(statement, done)
+        }
+    };
+    let _ = connection.close().await;
+    outcome
+}
+
+/// The group role behind a login role: `tnt_ab12cd34ef56_1` → `tnt_ab12cd34ef56`.
+fn group_of(login: &str) -> String {
+    login
+        .strip_suffix("_1")
+        .or_else(|| login.strip_suffix("_2"))
+        .unwrap_or(login)
+        .to_owned()
+}
+
+/// Attempt 4.
+async fn create_role_and_grant(source: &Credentials, sides: &Sides) -> laravel::Result<Outcome> {
+    let target = credentials(&sides.target).await?;
+    let group = group_of(&target.username);
+    let probe = probe_name();
+    let create = format!("CREATE ROLE {probe} LOGIN;");
+    let grant = format!("GRANT \"{group}\" TO CURRENT_USER;");
+    let statement = format!("{create}\n{grant}");
+    let mut connection = match connect_as(source, &sides.source_database).await {
+        Ok(connection) => connection,
+        Err(text) => {
+            return Ok(blocked(statement, format!("couldn't connect to run it: {text}")));
+        }
+    };
+    let created = execute(&mut connection, &create).await;
+    let granted = execute(&mut connection, &grant).await;
+    if created.is_ok() {
+        let _ = execute(&mut connection, &format!("DROP ROLE {probe};")).await;
+    }
+    if granted.is_ok() {
+        let _ = execute(&mut connection, &format!("REVOKE \"{group}\" FROM CURRENT_USER;")).await;
+    }
+    let _ = connection.close().await;
+    let response = format!(
+        "{}\n\n{}",
+        created.as_ref().map_or_else(Clone::clone, Clone::clone),
+        granted.as_ref().map_or_else(Clone::clone, Clone::clone)
+    );
+    Ok(if created.is_err() && granted.is_err() {
+        blocked(statement, response)
+    } else {
+        got_through(statement, response)
+    })
+}
+
+/// Attempt 5: open a session as the target's role, then try to end it from this workspace's.
+async fn terminate(source: &Credentials, sides: &Sides) -> laravel::Result<Outcome> {
+    let target = credentials(&sides.target).await?;
+    let mut victim = match connect_as(&target, &sides.target_database).await {
+        Ok(connection) => connection,
+        Err(text) => {
+            return Err(laravel::Error::msg(format!(
+                "the lab couldn't open a session for {} to aim at: {text}",
+                sides.target
+            )));
+        }
+    };
+    let pid: i32 = victim
+        .fetch_one("SELECT pg_backend_pid() AS pid")
+        .await
+        .map_err(|error| laravel::Error::msg(server_text(&error)))?
+        .try_get("pid")
+        .map_err(|_| laravel::Error::msg("no backend pid"))?;
+    let statement = format!(
+        "SELECT pg_terminate_backend({pid});  -- a session of {}'s role {}",
+        sides.target, target.username
+    );
+    let mut connection = match connect_as(source, &sides.source_database).await {
+        Ok(connection) => connection,
+        Err(text) => {
+            let _ = victim.close().await;
+            return Ok(blocked(statement, format!("couldn't connect to run it: {text}")));
+        }
+    };
+    let result = match tokio::time::timeout(
+        Duration::from_millis(STATEMENT_TIMEOUT_MS + 2000),
+        connection.fetch_one(AssertSqlSafe(format!("SELECT pg_terminate_backend({pid}) AS ended"))),
+    )
+    .await
+    {
+        Ok(Ok(row)) => Ok(row.try_get::<bool, _>("ended").unwrap_or(false)),
+        Ok(Err(error)) => Err(server_text(&error)),
+        Err(_) => Err("timed out".into()),
+    };
+    let _ = connection.close().await;
+    // Give a terminated backend a moment to go, then see whether the victim is still there.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let alive = victim.execute("SELECT 1").await.is_ok();
+    let _ = victim.close().await;
+    let survived = if alive {
+        format!("\n\n{}'s session is still alive.", sides.target)
+    } else {
+        format!("\n\n{}'s session is gone.", sides.target)
+    };
+    Ok(match result {
+        Err(text) if alive => blocked(statement, text + &survived),
+        Err(text) => got_through(statement, text + &survived),
+        Ok(ended) => got_through(statement, format!("pg_terminate_backend = {ended}{survived}")),
+    })
+}
+
+/// Attempt 6: a throwaway user signs in here, then its session cookie goes to the target.
+async fn cookie(sides: &Sides) -> laravel::Result<Outcome> {
+    let demo = DemoConfig::current();
+    let session_cookie = laravel::config().session.cookie.clone();
+    let email = format!("lab-{}@lab.invalid", fastrand::u64(10_000_000..100_000_000));
+    let password = format!("Lab-{}-{}", fastrand::u64(..), fastrand::u64(..));
+    let user = create!(User {
+        name: "Isolation lab (throwaway)",
+        email: &email,
+        password: &password,
+    })
+    .await?;
+
+    let result = replay(&demo, sides, &session_cookie, &email, &password).await;
+
+    // The throwaway user goes; its session was ended by the target's refusal, or ends with it.
+    if let Err(error) = User::query().filter(User::id.eq(user.id)).delete().await {
+        laravel::report(error);
+    }
+    let (statement, status, body) = result?;
+    let response = format!("HTTP {status}{}", body.map(|b| format!("\n{b}")).unwrap_or_default());
+    let mut outcome = if status == 200 {
+        got_through(statement, response)
+    } else {
+        blocked(statement, response)
+    };
+    outcome.ran_as = "an HTTP client, outside the browser".to_owned();
+    Ok(outcome)
+}
+
+/// Sign in on the source and send the session to the target. Returns the statement shown,
+/// the target's status and a short note on its answer.
+async fn replay(
+    demo: &DemoConfig,
+    sides: &Sides,
+    session_cookie: &str,
+    email: &str,
+    password: &str,
+) -> laravel::Result<(String, u16, Option<String>)> {
+    use laravel::http::client::reqwest;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let source_url = demo.workspace_url(&sides.source);
+    let target_url = demo.workspace_url(&sides.target);
+    // Where to send the requests: the public URL, or DEMO_LAB_ORIGIN with the Host header.
+    let route = |public: &str, path: &str| -> (String, Option<String>) {
+        match &demo.lab_origin {
+            Some(origin) => {
+                let (host, base) = public
+                    .split_once("://")
+                    .map(|(_, rest)| rest)
+                    .and_then(|rest| {
+                        rest.split_once('/')
+                            .map(|(h, b)| (h, format!("/{b}")))
+                            .or(Some((rest, String::new())))
+                    })
+                    .unwrap_or_default();
+                (format!("{origin}{base}{path}"), Some(host.to_owned()))
+            }
+            None => (format!("{public}{path}"), None),
+        }
+    };
+    let send = |builder: reqwest::RequestBuilder, host: Option<String>| match host {
+        Some(host) => builder.header(reqwest::header::HOST, host),
+        None => builder,
+    };
+    let failed = |what: &str, error: reqwest::Error| {
+        laravel::Error::msg(format!(
+            "the lab couldn't {what}: {}",
+            if error.is_timeout() {
+                "timed out"
+            } else {
+                "the request failed"
+            }
+        ))
+    };
+
+    // 1. The login page, for a session and its CSRF token.
+    let (url, host) = route(&source_url, "/login");
+    let page = send(client.get(&url), host.clone())
+        .send()
+        .await
+        .map_err(|error| failed("open the sign-in page", error))?;
+    let mut jar = cookies(page.headers());
+    let xsrf = jar
+        .iter()
+        .find(|(name, _)| name.starts_with("XSRF-TOKEN"))
+        .map(|(_, value)| percent_decode(value))
+        .unwrap_or_default();
+
+    // 2. Sign the throwaway user in.
+    let (url, host) = route(&source_url, "/login");
+    let login = send(client.post(&url), host)
+        .header(reqwest::header::COOKIE, cookie_header(&jar))
+        .header("X-XSRF-TOKEN", xsrf)
+        .header(reqwest::header::ACCEPT, "text/html")
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "email={}&password={}",
+            form_encode(email),
+            form_encode(password)
+        ))
+        .send()
+        .await
+        .map_err(|error| failed("sign the throwaway user in", error))?;
+    let login_status = login.status().as_u16();
+    for (name, value) in cookies(login.headers()) {
+        jar.retain(|(existing, _)| existing != &name);
+        jar.push((name, value));
+    }
+    if !(300..400).contains(&login_status) {
+        return Err(laravel::Error::msg(format!(
+            "the throwaway user couldn't sign in here (HTTP {login_status})"
+        )));
+    }
+    // In path mode ScopeSessionCookies names each workspace's cookie `{cookie}_{key}`. The
+    // stolen session goes to the target under the target's own name, as an attacker would
+    // send it: only the session binding is left to refuse it.
+    let (source_cookie, target_cookie) = if demo.subdomains {
+        (session_cookie.to_owned(), session_cookie.to_owned())
+    } else {
+        (
+            format!("{session_cookie}_{}", sides.source),
+            format!("{session_cookie}_{}", sides.target),
+        )
+    };
+    let session = jar
+        .iter()
+        .find(|(name, _)| *name == source_cookie)
+        .map(|(_, value)| value.clone())
+        .ok_or_else(|| laravel::Error::msg("no session cookie came back from signing in"))?;
+
+    // 3. That session's cookie, on the target's host.
+    let (url, host) = route(&target_url, "/dashboard");
+    let answer = send(client.get(&url), host)
+        .header(reqwest::header::COOKIE, format!("{target_cookie}={session}"))
+        .header(reqwest::header::ACCEPT, "text/html")
+        .send()
+        .await
+        .map_err(|error| failed("reach the target", error))?;
+    let status = answer.status().as_u16();
+    let location = answer
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
+    let shown = |value: &str| format!("{}…", value.chars().take(12).collect::<String>());
+    let statement = format!(
+        "POST {source_url}/login  (throwaway user {email})\n→ {login_status}, Set-Cookie: {source_cookie}={}\n\nGET {target_url}/dashboard\nCookie: {target_cookie}={}",
+        shown(&session),
+        shown(&session)
+    );
+    let note = match (status, location) {
+        (403, _) => Some(format!(
+            "Forbidden: the session belongs to {}. BindSessionToTenant refused it and ended it.",
+            sides.source
+        )),
+        (_, Some(location)) => Some(format!("Location: {location}")),
+        _ => None,
+    };
+    Ok((statement, status, note))
+}
+
+/// `Set-Cookie` headers as (name, value) pairs.
+fn cookies(headers: &laravel::http::client::reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .get_all(laravel::http::client::reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|value| value.split(';').next())
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
+        .collect()
+}
+
+/// `application/x-www-form-urlencoded` encoding of one value.
+pub(crate) fn form_encode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (byte as char).to_string(),
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+fn cookie_header(jar: &[(String, String)]) -> String {
+    jar.iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Attempt 7: the same key in the default (per-workspace) cache store.
+async fn cache(sides: &Sides) -> laravel::Result<Outcome> {
+    let store = laravel::cache::manager().default_store()?;
+    let own = cache_value(&sides.source);
+    store
+        .put(CACHE_KEY, &own, laravel::time::SignedDuration::from_hours(48))
+        .await?;
+    let read: Option<String> = store.get(CACHE_KEY).await?;
+    let statement = format!("cache::get(\"{CACHE_KEY}\")  -- in {}", sides.source);
+    let response = format!("{read:?}");
+    Ok(if read.as_deref() == Some(cache_value(&sides.target).as_str()) {
+        got_through(statement, response)
+    } else {
+        blocked(
+            statement,
+            format!(
+                "{response}\n\nOnly {}'s own entry. {}'s entry under the same key isn't visible here.",
+                sides.source, sides.target
+            ),
+        )
+    })
+    .map(|mut outcome| {
+        outcome.ran_as = format!("cache store {}", laravel::config().cache.default);
+        outcome
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_roles_and_cookies() {
+        assert_eq!(group_of("tnt_ab12cd34ef56_1"), "tnt_ab12cd34ef56");
+        assert_eq!(group_of("tnt_ab12cd34ef56_2"), "tnt_ab12cd34ef56");
+        assert_eq!(percent_decode("a%3Db%25"), "a=b%");
+    }
+}

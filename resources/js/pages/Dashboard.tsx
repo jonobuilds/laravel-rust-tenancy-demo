@@ -1,54 +1,32 @@
-import { Button, Card, Heading, Separator, Text } from '@fluxui-dev/react';
-import { ArrowUpRightIcon } from '@fluxui-dev/react/icons';
-import { Head, usePage } from '@inertiajs/react';
+import { Head } from '@inertiajs/react';
 
-import AppLayout from '@/layouts/AppLayout';
+import JobsCacheCard from '@/components/JobsCacheCard';
+import LifeCard from '@/components/LifeCard';
+import ProjectsCard from '@/components/ProjectsCard';
+import SettingsCard from '@/components/SettingsCard';
+import WorkspaceLayout from '@/layouts/WorkspaceLayout';
+import type { CacheDemo, JobResult, Life, Project, WorkspaceSettings } from '@/types/demo';
 
-const resources = [
-    {
-        title: 'Documentation',
-        description: 'Learn routing, models, validation, queues, and everything else Laravel Rust offers.',
-        href: 'https://laravel.com/rust/docs',
-    },
-    {
-        title: 'Flux components',
-        description: 'Build your interface with buttons, forms, tables, modals, and more from Flux for React.',
-        href: 'https://fluxui.dev/react/docs/installation',
-    },
-    {
-        title: 'Laravel Cloud',
-        description: 'Deploy your application in seconds, with databases, queues, and scaling handled for you.',
-        href: 'https://cloud.laravel.com',
-    },
-];
+interface Props {
+    projects: Project[];
+    jobs: { results: JobResult[]; waiting: number; cache: CacheDemo };
+    settings: WorkspaceSettings;
+    life: Life;
+}
 
-export default function Dashboard() {
-    const { user } = usePage().props.auth;
-
+export default function Dashboard({ projects, jobs, settings, life }: Props) {
     return (
-        <AppLayout>
-            <Head title="Dashboard" />
-
-            <Heading size="xl" level={1}>
-                Welcome back, {user!.name}
-            </Heading>
-            <Text className="mt-2 mb-6 text-base">You're logged in. Here are a few places to go next.</Text>
-
-            <Separator variant="subtle" />
-
-            <div className="mt-6 grid gap-4 md:grid-cols-3">
-                {resources.map((resource) => (
-                    <Card key={resource.title} className="flex flex-col">
-                        <Heading>{resource.title}</Heading>
-                        <Text className="mt-2 mb-4 grow">{resource.description}</Text>
-                        <div>
-                            <Button size="sm" href={resource.href} target="_blank" iconTrailing={ArrowUpRightIcon}>
-                                Open
-                            </Button>
-                        </div>
-                    </Card>
-                ))}
+        <WorkspaceLayout
+            title="Overview"
+            intro="Everything on this page came from this workspace's own database, on its own login role."
+        >
+            <Head title="Overview" />
+            <ProjectsCard projects={projects} />
+            <JobsCacheCard results={jobs.results} waiting={jobs.waiting} cache={jobs.cache} />
+            <div className="grid gap-8 xl:grid-cols-2">
+                <SettingsCard settings={settings} />
+                <LifeCard life={life} />
             </div>
-        </AppLayout>
+        </WorkspaceLayout>
     );
 }

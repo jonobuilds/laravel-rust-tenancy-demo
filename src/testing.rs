@@ -24,6 +24,9 @@ pub fn configure() -> ApplicationBuilder {
             ("SESSION_DRIVER", "memory"),
             ("SMS_SENDER", "log"),
             ("WORKFLOW_STORE", "memory"),
+            // The central site answers on `localhost`, as the test client sends.
+            ("DEMO_BASE_DOMAIN", "localhost"),
+            ("TENANCY_PENDING_POOL_SIZE", "0"),
         ])
         .refresh_database()
 }

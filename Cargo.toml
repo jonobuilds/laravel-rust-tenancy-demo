@@ -1,5 +1,5 @@
 [package]
-name = "laravel-rust-flux-react"
+name = "laravel-rust-tenancy-demo"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
@@ -10,12 +10,18 @@ publish = false
 name = "app"
 
 [dependencies]
-laravel-rust = { version = "0.1", features = ["database-postgres", "redis", "sqs"] }
+fastrand = "2"
+laravel-rust = { version = "0.2", features = ["database-postgres", "redis", "sqs"] }
+laravel-rust-tenancy = "=0.2.0-beta.8"
+# Database TLS trusts the system's CA bundle (SSL_CERT_FILE, or the OS store) instead of the
+# copy of Mozilla's roots compiled into sqlx: with this feature on, sqlx loads only the native
+# roots. laravel-rust picks sqlx's webpki roots; this adds the native ones, which win.
+sqlx = { version = "0.9", default-features = false, features = ["tls-rustls-ring-native-roots"] }
 mimalloc = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "time"] }
 tracing = "0.1"
 
 # Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
