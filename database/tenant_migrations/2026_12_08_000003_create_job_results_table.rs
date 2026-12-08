@@ -1,7 +1,7 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// What the "Jobs and cache" card's queued job writes back, in the workspace's own database.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("job_results", |table| {
             table.id();

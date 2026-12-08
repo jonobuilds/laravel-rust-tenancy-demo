@@ -3,9 +3,9 @@ name: laravel-rust-tenancy
 description: Writes multi-tenant code with laravel-rust-tenancy, a database per tenant. Use when adding tenant or central routes, tenant models and migrations, jobs, workflows, streamed responses or spawned tasks that touch tenant data, users and sessions on tenant domains, the cache, or `tenants:*` commands.
 ---
 
-<!-- Written by `tenancy:install` from laravel-rust-tenancy 0.2.0-beta.8. Edit freely; it's never overwritten. -->
+<!-- Written by `tenancy:install` from laravel-rust-tenancy 0.3.0-beta.1. Edit freely; it's never overwritten. -->
 
-# Multi-tenancy (laravel-rust-tenancy 0.2.0-beta.8)
+# Multi-tenancy (laravel-rust-tenancy 0.3.0-beta.1)
 
 Each tenant is a row in a central table, found by its key (`src/tenancy.rs`), with its own database. Requests on a tenant's host run in that tenant's scope, where the default connection is the tenant's. Everything here fails closed: code that loses its tenant gets an error, not the central database. Full documentation: https://jonobuilds.github.io/laravel-rust-tenancy/
 

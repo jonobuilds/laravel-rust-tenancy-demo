@@ -157,7 +157,7 @@ pub fn showcase_name(key: &str) -> Option<&'static str> {
 
 /// The central connection, from anywhere: inside a workspace the default connection is the
 /// workspace's own.
-pub fn central() -> laravel::Result<laravel::db::AnyConnection> {
+pub fn central() -> laravel::Result<laravel::db::Connection> {
     let name = laravel::config()
         .section::<laravel_rust_tenancy::TenancyConfig>()
         .central_connection

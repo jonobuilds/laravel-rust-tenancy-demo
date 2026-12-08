@@ -32,7 +32,7 @@ impl inertia::Middleware for HandleInertiaRequests {
             status => request.session().ok().and_then(|session| session.get::<String>("status")),
             central_url => demo.central_url(),
             repository_url => demo.repository_url.clone(),
-            package_version => "0.2.0-beta.8",
+            package_version => "0.3.0-beta.1",
             workspace => workspace,
             resolved => resolved,
             other_showcase => other,

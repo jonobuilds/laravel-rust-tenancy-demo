@@ -18,7 +18,7 @@ Live at <https://laravel-rust-tenancy-demo.jonobuilds.dev>.
 | Isolation lab | Workspace → Isolation lab | Database per tenant, login role per tenant, closed central database |
 | Invoice #42 | Workspace → Invoice workflow | `workflows::as_tenant`, tenant-scoped unique keys and resume URLs |
 | Jobs and cache | Workspace → Jobs and cache | `TenantAware` jobs, the tenant cache store |
-| Rolling migration | Under the hood | `tenants:migrate --rolling`, `--status --json` |
+| Rolling migration | Under the hood | `tenants:migrate --rolling`, `--status --json`, `tenants:migrate:status` |
 
 Every workspace page has a dark "How this request was resolved" panel, filled from the live
 request: tenant, how it was identified, `current_database()`, `current_user`, the session
@@ -26,7 +26,9 @@ cookie's scope, the cache store, the queue tag and the trace span.
 
 **The isolation lab.** Each attempt runs on its own connection as the workspace's runtime
 login role, with a 3-second statement timeout. Ten runs a minute per workspace. The target is
-the other showcase (globex, or acme when you are in globex).
+the other showcase (globex, or acme when you are in globex). A refusal shows the server's own
+message and SQLSTATE, as `FATAL` for a refused login and `ERROR` for a refused statement.
+Laravel Rust 0.3's driver keeps the message and code, not PostgreSQL's DETAIL or HINT lines.
 
 1. Connect to the target's database.
 2. Connect to the demo's central database.
@@ -36,6 +38,11 @@ the other showcase (globex, or acme when you are in globex).
 6. The session cookie. The lab signs a throwaway user in on this workspace and sends *that*
    session's cookie to the target. It never touches the visitor's own cookie. The target
    answers 403, and the throwaway user is deleted.
+   - A 403 counts as blocked only without an `X-CSRF-Error` header: that is the session
+     binding's refusal.
+   - Laravel Rust's CSRF check also answers 403, with `X-CSRF-Error: token-mismatch`. A CSRF
+     failure never reached the session check, so it is shown as **Not tested**, never as
+     blocked, and the response says which 403 it was.
 7. `cache::get` of a key every workspace writes.
 
 Any attempt that gets through is shown in red and logged at `ERROR` with target
@@ -47,9 +54,9 @@ data. Attempt 2 targets the demo's own central database, which is closed.
 
 ## How it's built
 
-- Laravel for Rust 0.2, from the `laravel-rust-flux-react` starter kit: Inertia, React, Flux
-  UI and Tailwind.
-- laravel-rust-tenancy `=0.2.0-beta.8`, installed with `tenancy:install --users`.
+- Laravel for Rust `=0.3.0`, from the `laravel-rust-flux-react` starter kit: Inertia, React,
+  Flux UI and Tailwind.
+- laravel-rust-tenancy `=0.3.0-beta.1`, installed with `tenancy:install --users`.
   - Each workspace has its own database and its own login role: `tenant_database_users = true`.
   - Role passwords are set as plain text, which Neon requires:
     `tenant_user_passwords = Plaintext`.
@@ -139,8 +146,8 @@ Cloud sets `APP_KEY` itself. Set these:
 | `APP_DEBUG` | `false` | No error details on public pages |
 | `APP_URL` | `https://laravel-rust-tenancy-demo.jonobuilds.dev` | Scheme and port for the URLs the demo builds |
 | `DB_CONNECTION` | `postgres` | |
-| `DATABASE_URL` | `postgres://<user>:<password>@<endpoint>.<region>.aws.neon.tech/production?sslmode=verify-full` | The central database. Use the endpoint's direct host under its Neon name, `ep-….eu-west-2.aws.neon.tech`, not the `-pooler` one and not Cloud's `ep-….aws-eu-west-2.pg.laravel.cloud` alias (see below). The user needs `CREATEDB` and `CREATEROLE`. Keep `sslmode=verify-full` |
-| `SSL_CERT_FILE` | `/etc/ssl/certs/ca-certificates.crt` | The system CA bundle that `verify-full` checks the server against (see below) |
+| `DATABASE_URL` | `postgres://<user>:<password>@<endpoint>.<region>.aws.neon.tech/production?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt` | The central database. Use the endpoint's direct host under its Neon name, `ep-….eu-west-2.aws.neon.tech`, not the `-pooler` one and not Cloud's `ep-….aws-eu-west-2.pg.laravel.cloud` alias (see below). The user needs `CREATEDB` and `CREATEROLE`. Keep `sslmode=verify-full` and `sslrootcert` (see below) |
+| `SERVER_IDLE_TIMEOUT` | `0` | Keep idle keep-alive connections open and let Cloud's proxy close them (see below) |
 | `SESSION_DRIVER` | `database` | |
 | `SESSION_CONNECTION` | `postgres` | |
 | `CACHE_STORE` | `database` | Shared by every instance, as `on_one_runner` and the rate limits need |
@@ -167,16 +174,24 @@ Cloud sets `APP_KEY` itself. Set these:
 Leave `SESSION_DOMAIN` unset. Session cookies must stay host-only, so each workspace's
 subdomain has its own.
 
-**About `verify-full` and the system bundle.** This app turns on sqlx's
-`tls-rustls-ring-native-roots` feature (see `Cargo.toml`). Database TLS then trusts only the
-system's CA certificates, not the copy of Mozilla's roots compiled into sqlx.
+**About `verify-full` and the system bundle.** In Laravel for Rust 0.3, `sslrootcert`
+*replaces* the roots database TLS trusts. So `sslrootcert=/etc/ssl/certs/ca-certificates.crt`
+makes `verify-full` trust the system's CA bundle and nothing else.
 
-- `SSL_CERT_FILE` names the bundle explicitly.
-- Without it, Linux falls back to the usual locations, such as
-  `/etc/ssl/certs/ca-certificates.crt`.
-- A `sslrootcert=` parameter in the URL adds a certificate on top of those roots. It doesn't
-  replace them.
-- On Laravel Cloud's image (Ubuntu 24.04) the bundle is `/etc/ssl/certs/ca-certificates.crt`.
+- That path is the bundle on Laravel Cloud's image (Ubuntu 24.04). On macOS it's
+  `/etc/ssl/cert.pem`.
+- Without `sslrootcert`, 0.3 trusts the copy of Mozilla's roots compiled into the app plus the
+  operating system's store.
+- No Cargo feature or `SSL_CERT_FILE` is involved. The 0.2 version of this app needed both.
+  Remove `SSL_CERT_FILE` from the environment.
+- The package's plaintext role passwords need this verified transport. It judges the same URL.
+
+**About `SERVER_IDLE_TIMEOUT`.** From 0.3 the server closes a keep-alive connection after 75
+idle seconds by default. A proxy in front of it must not reuse a connection the server is
+closing, so the server's timeout must be longer than the proxy's. Laravel Cloud doesn't publish
+its proxy's upstream idle timeout, so the demo sets `0`: the server never closes an idle
+connection, and the proxy decides. Active requests and event streams are unaffected either
+way.
 
 **Why the Neon hostname.** Inside Cloud, the `*.pg.laravel.cloud` alias that Cloud shows for
 the database reaches the same endpoint, but it presents Neon's certificate, which is for
@@ -250,9 +265,6 @@ CI runs the same script with the runner's PostgreSQL.
 
 ## Known limits
 
-- In laravel-rust-tenancy 0.2.0-beta.8, `tenants:migrate:status` fails when every tenant has
-  its own role. It reads `tenant_migrations` as the runtime role, which may not read it.
-  "Under the hood" reads that table with the owner's credentials instead.
 - Locally, with subdomains on, `/t/<key>` redirects to the subdomain without the `:8000` port,
   because a primary domain has no port. On the deployed site there is no port, so the
   redirect works.
