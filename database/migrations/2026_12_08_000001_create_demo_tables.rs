@@ -1,11 +1,11 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// The demo's own central tables.
 ///
 /// - `demo_events`: the lifecycle events feed, one row per package event, central metadata
 ///   only (never anything from inside a workspace).
 /// - `demo_rolling_runs`: the nightly rolling migration's last status, as JSON.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("demo_events", |table| {
             table.id();

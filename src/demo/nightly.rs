@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 use laravel::time::civil::Date;
 use laravel_rust_tenancy::migrations::TenantMigrations;
 
@@ -71,7 +71,7 @@ pub fn tonight() -> &'static str {
     name_for(laravel::time::today())
 }
 
-async fn add_probe(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn add_probe(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .alter("projects", |table| {
             table.string(COLUMN).nullable();
@@ -79,7 +79,7 @@ async fn add_probe(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .await
 }
 
-async fn drop_probe(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+async fn drop_probe(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .alter("projects", |table| {
             table.drop_column(COLUMN);

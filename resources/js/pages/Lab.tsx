@@ -15,6 +15,8 @@ interface Attempt {
 interface Outcome {
     id: number;
     blocked: boolean;
+    /** The attempt didn't test isolation (a CSRF failure): never counted as blocked. */
+    not_tested: boolean;
     statement: string;
     response: string;
     ran_as: string;
@@ -75,7 +77,10 @@ export default function Lab({ attempts, target, runs_per_minute }: Props) {
     };
 
     const blocked = Object.values(states).filter((state) => state.kind === 'done' && state.outcome.blocked).length;
-    const succeeded = Object.values(states).filter((state) => state.kind === 'done' && !state.outcome.blocked).length;
+    const succeeded = Object.values(states).filter(
+        (state) => state.kind === 'done' && !state.outcome.blocked && !state.outcome.not_tested,
+    ).length;
+    const untested = Object.values(states).filter((state) => state.kind === 'done' && state.outcome.not_tested).length;
 
     return (
         <WorkspaceLayout
@@ -110,6 +115,7 @@ export default function Lab({ attempts, target, runs_per_minute }: Props) {
                 </button>
                 <p className="ms-auto text-sm" aria-live="polite">
                     <span className="font-mono text-lg font-semibold">{blocked}</span> of {attempts.length} blocked
+                    {untested > 0 && <span className="ms-2 font-semibold text-ink">· {untested} not tested</span>}
                     {succeeded > 0 && <span className="ms-2 font-semibold text-danger">· {succeeded} got through</span>}
                 </p>
             </div>
@@ -117,7 +123,8 @@ export default function Lab({ attempts, target, runs_per_minute }: Props) {
             <ol className="flex flex-col gap-4">
                 {attempts.map((attempt) => {
                     const state = states[attempt.id] ?? { kind: 'idle' };
-                    const breach = state.kind === 'done' && !state.outcome.blocked;
+                    const breach = state.kind === 'done' && !state.outcome.blocked && !state.outcome.not_tested;
+                    const untested = state.kind === 'done' && state.outcome.not_tested;
                     return (
                         <li
                             key={attempt.id}
@@ -164,6 +171,12 @@ export default function Lab({ attempts, target, runs_per_minute }: Props) {
                                 )}
                                 {state.kind === 'error' && <p className="mt-3 text-amber">{state.message}</p>}
                             </div>
+                            {untested && (
+                                <p role="status" className="bg-ground px-5 py-3 text-sm font-medium text-ink">
+                                    The target refused this request's CSRF token, so it never reached the session check.
+                                    A CSRF failure isn't tenant isolation, so it isn't counted as blocked.
+                                </p>
+                            )}
                             {breach && (
                                 <p role="alert" className="bg-danger-soft px-5 py-3 text-sm font-medium text-danger">
                                     This attempt got through. That's a bug in the package, and it has been logged.
@@ -197,6 +210,13 @@ function Verdict({ state }: { state: State }) {
         case 'error':
             return <span className="text-sm font-medium text-ink">Didn't run</span>;
         case 'done':
+            if (state.outcome.not_tested) {
+                return (
+                    <span className="rounded-full border border-line px-2.5 py-0.5 text-sm font-semibold text-ink">
+                        Not tested
+                    </span>
+                );
+            }
             return state.outcome.blocked ? (
                 <span className="rounded-full bg-teal-soft px-2.5 py-0.5 text-sm font-semibold text-teal-text">
                     Blocked

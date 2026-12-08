@@ -8,9 +8,8 @@
 
 use std::time::{Duration, Instant};
 
-use laravel::config::database::Source;
-use laravel::db::sqlx::postgres::{PgConnectOptions, PgDatabaseError};
-use laravel::db::sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row};
+use laravel::config::database::{ConnectionConfig, Database, Source};
+use laravel::db::{AssertSqlSafe, Connection, DatabaseError, DatabaseManager};
 use laravel::model::create;
 use laravel_rust_tenancy::{TenancyConfig, TenantKey};
 use serde::Serialize;
@@ -47,6 +46,8 @@ pub struct Attempt {
 pub struct Outcome {
     pub id: u8,
     pub blocked: bool,
+    /// The attempt didn't test isolation (a CSRF failure). Never counted as blocked.
+    pub not_tested: bool,
     pub statement: String,
     pub response: String,
     pub ran_as: String,
@@ -70,7 +71,7 @@ impl Sides {
         Ok(Self {
             source_database: tenancy.database_name(&TenantKey::parse(source)?)?,
             target_database: tenancy.database_name(&TenantKey::parse(&target)?)?,
-            central_database: template_options()?.get_database().unwrap_or("postgres").to_owned(),
+            central_database: template_database()?,
             source: source.to_owned(),
             target,
         })
@@ -156,7 +157,16 @@ pub async fn run(id: u8, sides: &Sides) -> laravel::Result<Outcome> {
     if outcome.ran_as.is_empty() {
         outcome.ran_as.clone_from(&source.username);
     }
-    if !outcome.blocked {
+    if outcome.not_tested {
+        tracing::warn!(
+            target: "isolation_lab",
+            attempt = id,
+            source = %sides.source,
+            target = %sides.target,
+            response = %outcome.response,
+            "an isolation lab attempt didn't test isolation"
+        );
+    } else if !outcome.blocked {
         tracing::error!(
             target: "isolation_lab",
             attempt = id,
@@ -192,8 +202,8 @@ async fn credentials(key: &str) -> laravel::Result<Credentials> {
     Ok(Credentials { username, password })
 }
 
-/// The tenant template's connection options: `DATABASE_URL`, TLS settings and all.
-pub(crate) fn template_options() -> laravel::Result<PgConnectOptions> {
+/// The tenant template connection's URL: `DATABASE_URL`, TLS settings and all.
+fn template_url() -> laravel::Result<url::Url> {
     let config = laravel::config();
     let template = &config.section::<TenancyConfig>().template_connection;
     let connection = config
@@ -202,60 +212,122 @@ pub(crate) fn template_options() -> laravel::Result<PgConnectOptions> {
         .get(template)
         .ok_or_else(|| laravel::Error::msg("no tenant template connection"))?;
     match &connection.source {
-        Source::Url(url) => url
-            .parse::<PgConnectOptions>()
-            .map_err(|_| laravel::Error::msg("the template connection's URL can't be parsed")),
-        Source::Postgres(options) => Ok(options.clone()),
-        _ => Err(laravel::Error::msg("the template connection isn't PostgreSQL")),
+        Source::Url(url) if url.starts_with("postgres") => {
+            url::Url::parse(url).map_err(|_| laravel::Error::msg("the template connection's URL can't be parsed"))
+        }
+        _ => Err(laravel::Error::msg("the template connection isn't a PostgreSQL URL")),
     }
 }
 
-/// Open a connection to `database` as `role`, with the lab's statement timeout.
-async fn connect_as(role: &Credentials, database: &str) -> Result<PgConnection, String> {
-    let options = template_options()
-        .map_err(|error| error.to_string())?
-        .database(database)
-        .username(&role.username)
-        .password(&role.password)
-        .application_name("lrt-demo isolation lab")
-        .options([("statement_timeout", STATEMENT_TIMEOUT_MS.to_string())]);
-    match tokio::time::timeout(Duration::from_secs(6), PgConnection::connect_with(&options)).await {
-        Ok(Ok(connection)) => Ok(connection),
-        Ok(Err(error)) => Err(server_text(&error)),
-        Err(_) => Err("timed out connecting (6 s)".into()),
+/// The database the template URL names: the central database.
+fn template_database() -> laravel::Result<String> {
+    let url = template_url()?;
+    let named = url
+        .query_pairs()
+        .filter(|(key, _)| key == "dbname")
+        .last()
+        .map(|(_, value)| value.into_owned());
+    let path = url.path().trim_start_matches('/');
+    Ok(named.unwrap_or_else(|| {
+        if path.is_empty() {
+            "postgres".to_owned()
+        } else {
+            path.to_owned()
+        }
+    }))
+}
+
+/// The template URL, pointed at `database` and logged in as `role`, with the lab's statement
+/// timeout. Its TLS parameters (`sslmode`, `sslrootcert`) stay as they are, so the lab connects
+/// exactly as the app does. Credentials and database in query parameters are dropped: they
+/// would override the ones set here.
+pub(crate) fn url_for(username: &str, password: &str, database: &str, application: &str) -> laravel::Result<String> {
+    let mut url = template_url()?;
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_ref(),
+                "user"
+                    | "password"
+                    | "dbname"
+                    | "application_name"
+                    | "options"
+                    | "statement_cache_capacity"
+                    | "statement-cache-capacity"
+            )
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(kept)
+        .append_pair("application_name", application)
+        .append_pair("options", &format!("-c statement_timeout={STATEMENT_TIMEOUT_MS}"))
+        .append_pair("statement_cache_capacity", "0");
+    url.set_path(&format!("/{database}"));
+    let unusable = |_| laravel::Error::msg("the template connection's URL can't take a login");
+    url.set_username(username).map_err(unusable)?;
+    url.set_password(Some(password)).map_err(unusable)?;
+    Ok(url.into())
+}
+
+/// A connection of its own to `url`: one session, outside the app's pools.
+pub(crate) fn dedicated(url: String) -> laravel::Result<Connection> {
+    let mut config = ConnectionConfig::new(url);
+    config.max_connections = 1;
+    config.idle_timeout = None;
+    config.max_lifetime = None;
+    let manager = DatabaseManager::new(&Database::default(), laravel::config().app.base_path.clone());
+    manager.connect(config)
+}
+
+/// Open a connection to `database` as `role`. The login happens here, with `SELECT 1`, so a
+/// refusal is the server's answer to the login.
+async fn connect_as(role: &Credentials, database: &str) -> Result<Connection, String> {
+    let connection = url_for(&role.username, &role.password, database, "lrt-demo isolation lab")
+        .and_then(dedicated)
+        .map_err(|_| "the lab couldn't build a connection (details withheld)".to_owned())?;
+    let login = connection.query("SELECT 1").scalar::<i32>();
+    match tokio::time::timeout(Duration::from_secs(6), login).await {
+        Ok(Ok(_)) => Ok(connection),
+        Ok(Err(error)) => {
+            connection.close().await;
+            Err(server_text(&error, "FATAL"))
+        }
+        Err(_) => {
+            connection.close().await;
+            Err("timed out connecting (6 s)".into())
+        }
     }
 }
 
 /// Run one statement, with the lab's timeout as a backstop to the server's.
-async fn execute(connection: &mut PgConnection, sql: &str) -> Result<String, String> {
-    let run = connection.execute(AssertSqlSafe(sql.to_owned()));
+async fn execute(connection: &Connection, sql: &str) -> Result<String, String> {
+    let run = connection.query(AssertSqlSafe(sql.to_owned())).unprepared();
     match tokio::time::timeout(Duration::from_millis(STATEMENT_TIMEOUT_MS + 2000), run).await {
         Ok(Ok(done)) => Ok(format!("OK ({} rows)", done.rows_affected())),
-        Ok(Err(error)) => Err(server_text(&error)),
+        Ok(Err(error)) => Err(server_text(&error, "ERROR")),
         Err(_) => Err("timed out".into()),
     }
 }
 
-/// An error as psql would print it: `ERROR:  …`, then `DETAIL:  …`. Anything that isn't the
-/// server's own message is said in general terms, so no host or address reaches the page.
-fn server_text(error: &laravel::db::sqlx::Error) -> String {
-    if let laravel::db::sqlx::Error::Database(database) = error
-        && let Some(postgres) = database.try_downcast_ref::<PgDatabaseError>()
-    {
-        let mut text = format!("{:?}:  {}", postgres.severity(), postgres.message()).replace("Error:", "ERROR:");
-        text = text.replacen("Fatal:", "FATAL:", 1);
-        if let Some(detail) = postgres.detail() {
-            text.push_str(&format!("\nDETAIL:  {detail}"));
+/// An error as psql would start it, `FATAL:  …` for a refused login and `ERROR:  …` for a
+/// refused statement, then its SQLSTATE. The driver keeps the server's message and code, not
+/// its DETAIL or HINT. Anything that isn't the server's own message is said in general terms,
+/// so no host or address reaches the page.
+fn server_text(error: &laravel::Error, severity: &str) -> String {
+    match error.downcast_ref::<DatabaseError>() {
+        Some(DatabaseError::Database(server)) => {
+            let mut text = format!("{severity}:  {}", server.message);
+            if let Some(code) = &server.code {
+                text.push_str(&format!("\nSQLSTATE:  {code}"));
+            }
+            text
         }
-        if let Some(hint) = postgres.hint() {
-            text.push_str(&format!("\nHINT:  {hint}"));
-        }
-        return text;
-    }
-    match error {
-        laravel::db::sqlx::Error::Tls(_) => "a TLS error (details withheld)".into(),
-        laravel::db::sqlx::Error::Io(_) => "a network error (details withheld)".into(),
-        laravel::db::sqlx::Error::PoolTimedOut => "timed out".into(),
+        Some(DatabaseError::Tls(_)) => "a TLS error (details withheld)".into(),
+        Some(DatabaseError::Io(_)) => "a network error (details withheld)".into(),
+        Some(DatabaseError::PoolTimedOut) => "timed out".into(),
         _ => "an error (details withheld)".into(),
     }
 }
@@ -264,6 +336,7 @@ fn blocked(statement: String, response: String) -> Outcome {
     Outcome {
         id: 0,
         blocked: true,
+        not_tested: false,
         statement,
         response,
         ran_as: String::new(),
@@ -287,14 +360,15 @@ async fn connect_attempt(source: &Credentials, database: &str) -> Outcome {
     let statement = format!("CONNECT TO {database} AS {} (sslmode as DATABASE_URL)", source.username);
     match connect_as(source, database).await {
         Err(text) => blocked(statement, text),
-        Ok(mut connection) => {
+        Ok(connection) => {
             let who = connection
-                .fetch_one("SELECT current_database()::text AS db")
+                .query("SELECT current_database()::text")
+                .scalar::<String>()
                 .await
                 .ok()
-                .and_then(|row| row.try_get::<String, _>("db").ok())
+                .flatten()
                 .unwrap_or_default();
-            let _ = connection.close().await;
+            connection.close().await;
             got_through(statement, format!("connected; current_database() = {who}"))
         }
     }
@@ -304,19 +378,19 @@ async fn connect_attempt(source: &Credentials, database: &str) -> Outcome {
 async fn create_database(source: &Credentials, sides: &Sides) -> Outcome {
     let probe = probe_name();
     let statement = format!("CREATE DATABASE {probe};");
-    let mut connection = match connect_as(source, &sides.source_database).await {
+    let connection = match connect_as(source, &sides.source_database).await {
         Ok(connection) => connection,
         Err(text) => return blocked(statement, format!("couldn't connect to run it: {text}")),
     };
-    let outcome = match execute(&mut connection, &statement).await {
+    let outcome = match execute(&connection, &statement).await {
         Err(text) => blocked(statement, text),
         Ok(done) => {
             // It owns what it made, so it can drop it again.
-            let _ = execute(&mut connection, &format!("DROP DATABASE {probe};")).await;
+            let _ = execute(&connection, &format!("DROP DATABASE {probe};")).await;
             got_through(statement, done)
         }
     };
-    let _ = connection.close().await;
+    connection.close().await;
     outcome
 }
 
@@ -337,21 +411,21 @@ async fn create_role_and_grant(source: &Credentials, sides: &Sides) -> laravel::
     let create = format!("CREATE ROLE {probe} LOGIN;");
     let grant = format!("GRANT \"{group}\" TO CURRENT_USER;");
     let statement = format!("{create}\n{grant}");
-    let mut connection = match connect_as(source, &sides.source_database).await {
+    let connection = match connect_as(source, &sides.source_database).await {
         Ok(connection) => connection,
         Err(text) => {
             return Ok(blocked(statement, format!("couldn't connect to run it: {text}")));
         }
     };
-    let created = execute(&mut connection, &create).await;
-    let granted = execute(&mut connection, &grant).await;
+    let created = execute(&connection, &create).await;
+    let granted = execute(&connection, &grant).await;
     if created.is_ok() {
-        let _ = execute(&mut connection, &format!("DROP ROLE {probe};")).await;
+        let _ = execute(&connection, &format!("DROP ROLE {probe};")).await;
     }
     if granted.is_ok() {
-        let _ = execute(&mut connection, &format!("REVOKE \"{group}\" FROM CURRENT_USER;")).await;
+        let _ = execute(&connection, &format!("REVOKE \"{group}\" FROM CURRENT_USER;")).await;
     }
-    let _ = connection.close().await;
+    connection.close().await;
     let response = format!(
         "{}\n\n{}",
         created.as_ref().map_or_else(Clone::clone, Clone::clone),
@@ -367,7 +441,7 @@ async fn create_role_and_grant(source: &Credentials, sides: &Sides) -> laravel::
 /// Attempt 5: open a session as the target's role, then try to end it from this workspace's.
 async fn terminate(source: &Credentials, sides: &Sides) -> laravel::Result<Outcome> {
     let target = credentials(&sides.target).await?;
-    let mut victim = match connect_as(&target, &sides.target_database).await {
+    let victim = match connect_as(&target, &sides.target_database).await {
         Ok(connection) => connection,
         Err(text) => {
             return Err(laravel::Error::msg(format!(
@@ -377,37 +451,46 @@ async fn terminate(source: &Credentials, sides: &Sides) -> laravel::Result<Outco
         }
     };
     let pid: i32 = victim
-        .fetch_one("SELECT pg_backend_pid() AS pid")
+        .query("SELECT pg_backend_pid()")
+        .scalar::<i32>()
         .await
-        .map_err(|error| laravel::Error::msg(server_text(&error)))?
-        .try_get("pid")
-        .map_err(|_| laravel::Error::msg("no backend pid"))?;
+        .map_err(|error| laravel::Error::msg(server_text(&error, "ERROR")))?
+        .ok_or_else(|| laravel::Error::msg("no backend pid"))?;
     let statement = format!(
         "SELECT pg_terminate_backend({pid});  -- a session of {}'s role {}",
         sides.target, target.username
     );
-    let mut connection = match connect_as(source, &sides.source_database).await {
+    let connection = match connect_as(source, &sides.source_database).await {
         Ok(connection) => connection,
         Err(text) => {
-            let _ = victim.close().await;
+            victim.close().await;
             return Ok(blocked(statement, format!("couldn't connect to run it: {text}")));
         }
     };
     let result = match tokio::time::timeout(
         Duration::from_millis(STATEMENT_TIMEOUT_MS + 2000),
-        connection.fetch_one(AssertSqlSafe(format!("SELECT pg_terminate_backend({pid}) AS ended"))),
+        connection
+            .query(AssertSqlSafe(format!("SELECT pg_terminate_backend({pid})")))
+            .scalar::<bool>(),
     )
     .await
     {
-        Ok(Ok(row)) => Ok(row.try_get::<bool, _>("ended").unwrap_or(false)),
-        Ok(Err(error)) => Err(server_text(&error)),
+        Ok(Ok(ended)) => Ok(ended.unwrap_or(false)),
+        Ok(Err(error)) => Err(server_text(&error, "ERROR")),
         Err(_) => Err("timed out".into()),
     };
-    let _ = connection.close().await;
+    connection.close().await;
     // Give a terminated backend a moment to go, then see whether the victim is still there.
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let alive = victim.execute("SELECT 1").await.is_ok();
-    let _ = victim.close().await;
+    // The same backend, not one the victim's pool opened after losing its session.
+    let alive = victim
+        .query("SELECT pg_backend_pid()")
+        .scalar::<i32>()
+        .await
+        .ok()
+        .flatten()
+        == Some(pid);
+    victim.close().await;
     let survived = if alive {
         format!("\n\n{}'s session is still alive.", sides.target)
     } else {
@@ -439,13 +522,8 @@ async fn cookie(sides: &Sides) -> laravel::Result<Outcome> {
     if let Err(error) = User::query().filter(User::id.eq(user.id)).delete().await {
         laravel::report(error);
     }
-    let (statement, status, body) = result?;
-    let response = format!("HTTP {status}{}", body.map(|b| format!("\n{b}")).unwrap_or_default());
-    let mut outcome = if status == 200 {
-        got_through(statement, response)
-    } else {
-        blocked(statement, response)
-    };
+    let answer = result?;
+    let mut outcome = session_outcome(answer, &sides.source);
     outcome.ran_as = "an HTTP client, outside the browser".to_owned();
     Ok(outcome)
 }
@@ -458,7 +536,7 @@ async fn replay(
     session_cookie: &str,
     email: &str,
     password: &str,
-) -> laravel::Result<(String, u16, Option<String>)> {
+) -> laravel::Result<Answer> {
     use laravel::http::client::reqwest;
 
     let client = reqwest::Client::builder()
@@ -535,8 +613,11 @@ async fn replay(
         jar.push((name, value));
     }
     if !(300..400).contains(&login_status) {
+        let csrf = csrf_error(login.headers())
+            .map(|error| format!(", X-CSRF-Error: {error}"))
+            .unwrap_or_default();
         return Err(laravel::Error::msg(format!(
-            "the throwaway user couldn't sign in here (HTTP {login_status})"
+            "the throwaway user couldn't sign in here (HTTP {login_status}{csrf})"
         )));
     }
     // In path mode ScopeSessionCookies names each workspace's cookie `{cookie}_{key}`. The
@@ -565,6 +646,7 @@ async fn replay(
         .await
         .map_err(|error| failed("reach the target", error))?;
     let status = answer.status().as_u16();
+    let csrf = csrf_error(answer.headers());
     let location = answer
         .headers()
         .get(reqwest::header::LOCATION)
@@ -577,15 +659,69 @@ async fn replay(
         shown(&session),
         shown(&session)
     );
-    let note = match (status, location) {
-        (403, _) => Some(format!(
-            "Forbidden: the session belongs to {}. BindSessionToTenant refused it and ended it.",
-            sides.source
-        )),
-        (_, Some(location)) => Some(format!("Location: {location}")),
-        _ => None,
-    };
-    Ok((statement, status, note))
+    Ok(Answer {
+        statement,
+        status,
+        csrf,
+        location,
+    })
+}
+
+/// The target's answer to the stolen session.
+struct Answer {
+    statement: String,
+    status: u16,
+    /// The `X-CSRF-Error` header: Laravel Rust's CSRF middleware sets it on its 403s.
+    csrf: Option<String>,
+    location: Option<String>,
+}
+
+/// Attempt 6's verdict. A 403 counts as blocked only when it isn't a CSRF failure: a CSRF 403
+/// says nothing about tenant isolation, so it's "not tested", never "blocked".
+fn session_outcome(answer: Answer, source: &str) -> Outcome {
+    let Answer {
+        statement,
+        status,
+        csrf,
+        location,
+    } = answer;
+    match (status, csrf) {
+        (403, Some(error)) => Outcome {
+            blocked: false,
+            not_tested: true,
+            ..blocked(
+                statement,
+                format!(
+                    "HTTP 403\nX-CSRF-Error: {error}\n\nA CSRF failure, not the session binding: the target \
+                     refused the request's CSRF token, so tenant isolation wasn't tested. Not counted as blocked."
+                ),
+            )
+        },
+        (403, None) => blocked(
+            statement,
+            format!(
+                "HTTP 403 (no X-CSRF-Error header: not a CSRF failure)\nForbidden: the session belongs to \
+                 {source}. BindSessionToTenant refused it and ended it."
+            ),
+        ),
+        (200, _) => got_through(statement, "HTTP 200".to_owned()),
+        (status, _) => blocked(
+            statement,
+            format!(
+                "HTTP {status}{}",
+                location
+                    .map(|location| format!("\nLocation: {location}"))
+                    .unwrap_or_default()
+            ),
+        ),
+    }
+}
+
+/// The `X-CSRF-Error` header's value, if the response has one.
+fn csrf_error(headers: &laravel::http::client::reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get("x-csrf-error")
+        .map(|value| value.to_str().unwrap_or("(not text)").to_owned())
 }
 
 /// `Set-Cookie` headers as (name, value) pairs.
@@ -667,6 +803,29 @@ async fn cache(sides: &Sides) -> laravel::Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn answer(status: u16, csrf: Option<&str>) -> Answer {
+        Answer {
+            statement: String::new(),
+            status,
+            csrf: csrf.map(str::to_owned),
+            location: None,
+        }
+    }
+
+    #[test]
+    fn a_csrf_403_is_never_counted_as_blocked() {
+        let csrf = session_outcome(answer(403, Some("token-mismatch")), "acme");
+        assert!(!csrf.blocked && csrf.not_tested);
+        assert!(csrf.response.contains("X-CSRF-Error: token-mismatch"));
+
+        let binding = session_outcome(answer(403, None), "acme");
+        assert!(binding.blocked && !binding.not_tested);
+        assert!(binding.response.contains("no X-CSRF-Error header"));
+
+        let through = session_outcome(answer(200, None), "acme");
+        assert!(!through.blocked && !through.not_tested);
+    }
 
     #[test]
     fn group_roles_and_cookies() {

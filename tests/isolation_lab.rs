@@ -77,7 +77,8 @@ async fn every_attempt_is_blocked_from_both_showcases(_app: Application) -> lara
         expect(&outcomes, 4, "permission denied to create role");
         expect(&outcomes, 4, "permission denied to grant role");
         expect(&outcomes, 5, "permission denied to terminate process");
-        expect(&outcomes, 6, "HTTP 403");
+        // Refused by the session binding, not by CSRF: a CSRF 403 would be "not tested".
+        expect(&outcomes, 6, "HTTP 403 (no X-CSRF-Error header");
         expect(&outcomes, 7, &format!("value written by {source}"));
 
         // The cookie attempt's throwaway user is gone again.

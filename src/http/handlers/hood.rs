@@ -1,18 +1,16 @@
 //! "Under the hood": central, public and read-only. Stat tiles from `tenants:usage` and the
 //! pending pool, the rolling migration from `tenants:migrate --status --json`, the workspaces
-//! table from `tenants:list --json`, and the lifecycle events feed. Nothing from inside a
+//! table from `tenants:list --json`, each workspace's schema from `tenants:migrate:status`, and
+//! the lifecycle events feed. Nothing from inside a
 //! workspace: no projects, users, invoices or cache entries.
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use laravel::inertia::{self, Page, props};
 use laravel::time::ToSpan as _;
-use laravel_rust_tenancy::TenantKey;
 use serde_json::{Value, json};
 
 use crate::demo::{DemoConfig, central, events, nightly, workspaces};
-use crate::tenancy::tenant_migrations;
 
 pub async fn show() -> laravel::Result<Page> {
     let demo = DemoConfig::current();
@@ -104,24 +102,48 @@ async fn cached_command(cache_key: &str, args: &[&str], seconds: i64) -> Option<
     if let Ok(Some(cached)) = store.get::<Value>(cache_key).await {
         return Some(cached);
     }
+    let (text, _) = run_command(args).await?;
+    // The JSON is the command's output; anything before it (a banner) is skipped.
+    let start = text.find(['[', '{', 'n'])?;
+    let value: Value = serde_json::from_str(text[start..].trim()).ok()?;
+    let _ = store.put(cache_key, &value, seconds.seconds()).await;
+    Some(value)
+}
+
+/// Run one of the application's own commands in a child process: its standard output and
+/// error, without terminal colours.
+async fn run_command(args: &[&str]) -> Option<(String, String)> {
     let exe = std::env::current_exe().ok()?;
     let output = tokio::time::timeout(
         Duration::from_secs(30),
         tokio::process::Command::new(exe)
             .args(args)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .output(),
     )
     .await
     .ok()?
     .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    // The JSON is the command's output; anything before it (a banner) is skipped.
-    let start = text.find(['[', '{', 'n'])?;
-    let value: Value = serde_json::from_str(text[start..].trim()).ok()?;
-    let _ = store.put(cache_key, &value, seconds.seconds()).await;
-    Some(value)
+    let plain = |bytes: &[u8]| without_colours(&String::from_utf8_lossy(bytes));
+    Some((plain(&output.stdout), plain(&output.stderr)))
+}
+
+fn without_colours(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // `ESC [ … letter`
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Each workspace's current login role, from the package's credentials table (names only).
@@ -142,9 +164,8 @@ async fn created_at() -> laravel::Result<Vec<(String, Option<laravel::time::Time
         .collect()
 }
 
-/// Each workspace's schema: how many registered tenant migrations it hasn't run. It reads only
-/// the package's `tenant_migrations` bookkeeping table, as `tenants:migrate:status` does; cached
-/// for a minute.
+/// Each workspace's schema, from the package's `tenants:migrate:status`: how many registered
+/// tenant migrations it hasn't run. Cached for a minute.
 async fn schema_status() -> Vec<(String, String)> {
     let Ok(store) = laravel::cache::manager().default_store() else {
         return Vec::new();
@@ -152,55 +173,38 @@ async fn schema_status() -> Vec<(String, String)> {
     if let Ok(Some(cached)) = store.get::<Vec<(String, String)>>("hood:schema").await {
         return cached;
     }
-    let Ok(teams) = crate::tenancy::Team::query().get().await else {
+    let Some((out, err)) = run_command(&["tenants:migrate:status"]).await else {
         return Vec::new();
     };
-    let registered: BTreeSet<String> = tenant_migrations().names().into_iter().map(str::to_owned).collect();
-    let mut statuses = Vec::new();
-    for team in teams {
-        if team.database_identity.is_none() {
-            continue;
-        }
-        let Ok(key) = TenantKey::parse(&team.slug) else {
-            continue;
-        };
-        let text = match applied_migrations(&key).await {
-            Ok(applied) => match registered.difference(&applied).count() {
-                0 => "up to date".to_owned(),
-                pending => format!("{pending} pending"),
-            },
-            Err(error) => {
-                tracing::warn!(tenant = %team.slug, %error, "schema status unavailable");
-                "unavailable".to_owned()
-            }
-        };
-        statuses.push((team.slug.clone(), text));
-    }
+    let statuses = migration_statuses(&out, &err);
     let _ = store.put("hood:schema", &statuses, 60.seconds()).await;
     statuses
 }
 
-/// The migrations recorded in a workspace's `tenant_migrations`, read with the template
-/// connection's (owner) credentials. `tenants:migrate:status` runs as the workspace's runtime
-/// role, which can't read that table when every workspace has its own role.
-async fn applied_migrations(key: &TenantKey) -> laravel::Result<BTreeSet<String>> {
-    use laravel::db::sqlx::{Connection as _, PgConnection};
-    let database = laravel::config()
-        .section::<laravel_rust_tenancy::TenancyConfig>()
-        .database_name(key)?;
-    let options = crate::demo::lab::template_options()?
-        .database(&database)
-        .application_name("lrt-demo under the hood")
-        .options([("statement_timeout", "3000")]);
-    let mut connection = PgConnection::connect_with(&options)
-        .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    let names: Vec<String> = laravel::db::sqlx::query_scalar("SELECT migration FROM tenant_migrations")
-        .fetch_all(&mut connection)
-        .await
-        .map_err(|error| laravel::Error::msg(error.to_string()))?;
-    let _ = connection.close().await;
-    Ok(names.into_iter().collect())
+/// `tenants:migrate:status` prints `<key>: <n> pending` for each workspace it read, and
+/// `<key>: failed: <why>` for one it couldn't.
+fn migration_statuses(out: &str, err: &str) -> Vec<(String, String)> {
+    let read = out.lines().filter_map(|line| {
+        let (key, rest) = line.trim().split_once(": ")?;
+        let (pending, partial) = rest
+            .split_once(" pending")
+            .map(|(n, more)| (n, more.trim_start_matches(", ")))?;
+        let pending: usize = pending.parse().ok()?;
+        let text = match (pending, partial) {
+            (0, "") => "up to date".to_owned(),
+            (_, "") => format!("{pending} pending"),
+            _ => rest.to_owned(),
+        };
+        Some((key.to_owned(), text))
+    });
+    let failed = err.lines().filter_map(|line| {
+        let (key, rest) = line.trim().split_once(": ")?;
+        rest.starts_with("failed:").then(|| {
+            tracing::warn!(tenant = %key, error = %rest, "schema status unavailable");
+            (key.to_owned(), "unavailable".to_owned())
+        })
+    });
+    read.chain(failed).collect()
 }
 
 /// The database server's version, without its address.
@@ -214,4 +218,25 @@ async fn database_server() -> laravel::Result<String> {
             .next()
             .unwrap_or_default()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_status_commands_summary() {
+        let out = "acme: 0 pending\n+-----------+-------+\n| Migration | Batch |\nglobex: 1 pending\nquiet-otter: 2 pending, 1 partially applied\nChecked 3 tenants, 0 failed.\n";
+        let err = "broken-fox: failed: the database is gone\n";
+        assert_eq!(
+            migration_statuses(out, err),
+            [
+                ("acme".to_owned(), "up to date".to_owned()),
+                ("globex".to_owned(), "1 pending".to_owned()),
+                ("quiet-otter".to_owned(), "2 pending, 1 partially applied".to_owned()),
+                ("broken-fox".to_owned(), "unavailable".to_owned()),
+            ]
+        );
+        assert_eq!(without_colours("\u{1b}[32macme: 0 pending\u{1b}[0m"), "acme: 0 pending");
+    }
 }

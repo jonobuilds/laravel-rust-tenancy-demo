@@ -11,18 +11,15 @@ name = "app"
 
 [dependencies]
 fastrand = "2"
-laravel-rust = { version = "0.2", features = ["database-postgres", "redis", "sqs"] }
-laravel-rust-tenancy = "=0.2.0-beta.8"
-# Database TLS trusts the system's CA bundle (SSL_CERT_FILE, or the OS store) instead of the
-# copy of Mozilla's roots compiled into sqlx: with this feature on, sqlx loads only the native
-# roots. laravel-rust picks sqlx's webpki roots; this adds the native ones, which win.
-sqlx = { version = "0.9", default-features = false, features = ["tls-rustls-ring-native-roots"] }
+laravel-rust = { version = "=0.3.0", features = ["database-postgres", "redis", "sqs"] }
+laravel-rust-tenancy = "=0.3.0-beta.1"
 mimalloc = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "time"] }
 tracing = "0.1"
+url = "2"
 
 # Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
 [profile.dev]
